@@ -194,117 +194,6 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
     master_eda_table.index.names = ['', '']
     master_eda_table.columns.names = ['', '']
 
-    # def eda_to_latex(master_eda_table: pd.DataFrame) -> str:
-    #     markets = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT']
-    #     market_features = {'Underlying': ['RV', 'VoV'], 'Perps': ['RV', 'VoV', 'Basis']}
-    #     latex = StringIO()
-    #     latex.write(r'\begin{table}[H]' + '\n')
-    #     latex.write(r'\centering' + '\n')
-    #     latex.write(r'\normalsize' + '\n')
-    #     latex.write(r'\begin{tabular}{lllrrrr}' + '\n')
-    #     latex.write(r'\toprule' + '\n')
-    #     latex.write(r'Crypto Pair & Market & Feature & Total & Min & Mean & Max \\' + '\n')
-    #     latex.write(r'\midrule' + '\n')
-    #     for market_idx, market in enumerate(markets):
-    #         latex.write(rf'\multirow{{5}}{{*}}{{{market}}}' + '\n')
-    #         row_idx = 0
-    #         for market_type, features in market_features.items():
-    #             for feature_idx, feature in enumerate(features):
-    #                 try:
-    #                     row = master_eda_table.loc[(market_type, feature), market]
-    #                     total = row['Total']
-    #                     minimum = row['Min']
-    #                     mean = row['Mean']
-    #                     maximum = row['Max']
-    #                     values = (f'{total:,.2f}', f'{minimum: .2f}', f'{mean: .2f}', f'{maximum: .2f}')
-    #                     # Underlying
-    #                     if row_idx == 0:
-    #                         latex.write(rf'& \multirow{{2}}{{*}}{{{market_type}}}'
-    #                                     rf' & {feature}'
-    #                                     rf' & {values[0]} & {values[1]} & '
-    #                                     rf'{values[2]} & {values[3]} \\' + '\n')
-    #                     elif row_idx == 1:
-    #                         latex.write(rf'& & {feature}'
-    #                                     rf' & {values[0]} & {values[1]} & '
-    #                                     rf'{values[2]} & {values[3]} \\' + '\n')
-    #                         latex.write(r'\cline{2-7}' + '\n')
-    #                     # Perps.
-    #                     elif row_idx == 2:
-    #                         latex.write(rf'& \multirow{{3}}{{*}}{{{market_type}}}'
-    #                                     rf' & {feature}'
-    #                                     rf' & {values[0]} & {values[1]} & '
-    #                                     rf'{values[2]} & {values[3]} \\' + '\n')
-    #
-    #                     # Remaining Perps. rows
-    #                     else:
-    #                         latex.write(rf'& & {feature}'
-    #                                     rf' & {values[0]} & {values[1]} & '
-    #                                     rf'{values[2]} & {values[3]} \\' + '\n')
-    #                     row_idx += 1
-    #                 except KeyError:
-    #                     continue
-    #         latex.write(r'\midrule' + '\n')
-    #     # Aggregated Options
-    #     aggregated_options_idx = master_eda_table.index.get_level_values(0) == 'Options'
-    #     rows = master_eda_table.loc[aggregated_options_idx, "BTC/USDT"]
-    #
-    #     # def from_html_latex(feature: str) -> str:
-    #     #     match = re.search(r'(?P<prefix>.*?SVIX)<sub>0<span>&#10230;</span>(?P<maturity>[^<]+)</sub>', feature)
-    #     #     if match:
-    #     #         prefix = match.group('prefix')
-    #     #         maturity = match.group('maturity')
-    #     #         pdb.set_trace()
-    #     #         return rf"$\text{{{prefix}}}_{{0\rightarrow {maturity}}}$"
-    #     #     return feature
-    #     def from_html_latex(feature: str) -> str:
-    #         match = re.search(r'(?P<prefix>.*?SVIX)<sub>0<span>&#10230;</span>(?P<maturity>[^<]+)</sub>', feature)
-    #         if match:
-    #             prefix = match.group('prefix').replace('Crypto SVIX', 'CSVIX')
-    #             maturity = match.group('maturity')
-    #             return rf"$\text{{{prefix}}}_{{0\rightarrow {maturity}}}$"
-    #
-    #     # Aggregated Options
-    #     aggregated_options_idx = master_eda_table.index.get_level_values(0) == 'Options'
-    #     rows = master_eda_table.loc[aggregated_options_idx, 'BTC/USDT']
-    #     for idx, feature in enumerate(rows.index.get_level_values(1)):
-    #         row = rows.loc[rows.index.get_level_values(1) == feature, :].iloc[0]
-    #         if idx == 0:
-    #             latex.write(
-    #                 rf'\multirow{{6}}{{*}}{{}}'
-    #                 rf' & \multirow{{6}}{{*}}{{Options}}'
-    #                 rf' & {from_html_latex(feature)}'
-    #                 rf' & {row["Total"]:,.0f}'
-    #                 rf' & {row["Min"]:.2f}'
-    #                 rf' & {row["Mean"]:.2f}'
-    #                 rf' & {row["Max"]:.2f} \\'
-    #                 '\n'
-    #             )
-    #         else:
-    #             latex.write(
-    #                 rf' & '
-    #                 rf' & {from_html_latex(feature)}'
-    #                 rf' & {row["Total"]:,.0f}'
-    #                 rf' & {row["Min"]:.2f}'
-    #                 rf' & {row["Mean"]:.2f}'
-    #                 rf' & {row["Max"]:.2f} \\'
-    #                 '\n'
-    #             )
-    #     # Aggregated Drawdowns
-    #     row = master_eda_table.loc[('Aggregated', 'Drawdowns'), 'BTC/USDT']
-    #     total = row['Total']
-    #     minimum = row['Min']
-    #     mean = row['Mean']
-    #     maximum = row['Max']
-    #     latex.write(r'\multirow{1}{*}{}'
-    #                 r' & Aggregated & Drawdowns'
-    #                 rf' & {total:,.2f}'
-    #                 rf' & {minimum: .2f}'
-    #                 rf' & {mean: .2f}'
-    #                 rf' & {maximum: .2f} \\'+ '\n')
-    #     latex.write(r'\bottomrule' + '\n')
-    #     latex.write(r'\end{tabular}' + '\n')
-    #     latex.write(r'\end{table}' + '\n')
-    #     return latex.getvalue()
     def eda_to_latex(master_eda_table: pd.DataFrame) -> str:
         markets = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT']
         market_features = {'Underlying': ['RV', 'VoV'], 'Perps': ['RV', 'VoV', 'Basis']}
@@ -386,6 +275,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
             if market_idx < len(markets) - 1:
                 latex.write(r'\midrule' + '\n')
         # Aggregated Options
+
         def from_html_latex(feature: str) -> str:
             match = re.search(r'(?P<prefix>.*?SVIX)<sub>0<span>&#10230;</span>(?P<maturity>[^<]+)</sub>', feature)
             if match:
@@ -435,8 +325,13 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
         latex.write(r'\end{tabular}' + '\n')
         latex.write(r'\end{table}' + '\n')
         return latex.getvalue()
-    print(eda_to_latex(master_eda_table))
-    pdb.set_trace()
+
+    def export_latex_table_to_txt(master_eda_table: pd.DataFrame, output_path: str | Path) -> None:
+        latex_table = eda_to_latex(master_eda_table)
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(latex_table, encoding='utf-8')
+    export_latex_table_to_txt(master_eda_table, './summary.txt')
 
 
 def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = 3, show_legend: bool = True):
@@ -545,7 +440,7 @@ def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = 3, show
 
 def add_subfig_annotations(parent_fig, sub_annotations, row, col):
     subplot_ref = parent_fig.get_subplot(row=row, col=col)
-    x_ref = subplot_ref.xaxis.plotly_name.replace('axis', '')  # 'xaxis2' -> 'x2'
+    x_ref = subplot_ref.xaxis.plotly_name.replace('axis', '')
     y_ref = subplot_ref.yaxis.plotly_name.replace('axis', '')
     for ann in sub_annotations:
         ann_clean = {k: v for k, v in ann.items() if k not in ('xref', 'yref', 'axref', 'ayref')}
