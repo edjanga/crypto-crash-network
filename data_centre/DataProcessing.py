@@ -1,12 +1,204 @@
+#from __future__ import annotations
+import glob
+from pathlib import Path
 import os
 import pdb
 import pandas as pd
 import polars as pl
 import numpy as np
+import re
 from config import SYMBOLS, DATE_FORMAT
-
-
 import polars as pl
+import numpy as np
+import pandas as pd
+from config import REQUIRED_COLUMNS
+from typing import List
+
+
+def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
+    df = pd.read_parquet(filepath)
+    missing = set(REQUIRED_COLUMNS) - set(df.columns)
+    if missing:
+        raise ValueError(f"Input file is missing required columns: {missing}")
+    if 'mid_price' not in df.columns:
+        df['mid_price'] = (df['bid_price'] + df['ask_price']) / 2
+    df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True)
+    df['expiration'] = pd.to_datetime(df['expiration'], utc=True)
+    keep = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'mid_price']
+    df = df[keep].set_index("timestamp").sort_index()
+    resampled = df.groupby('symbol', group_keys=True).resample(freq).last().groupby(level='symbol')
+    resampled = resampled.ffill().dropna(subset=['mid_price', 'underlying_price', 'strike_price', 'expiration'])
+    resampled = resampled.reset_index()
+    return resampled
+
+
+def _svix_variance_for_slice(chain: pd.DataFrame, forward: float, tenor_years: float, r: float) -> float | None:
+    if tenor_years <= 0 or chain.empty:
+        return None
+    otm = chain[((chain['type'] == 'put') & (chain['strike_price'] <= forward)) |
+                ((chain['type'] == 'call') & (chain['strike_price'] >= forward))].copy()
+    otm = otm.groupby('strike_price', as_index=False)['mid_price'].mean()
+    otm = otm.sort_values('strike_price')
+    if len(otm) < 3:
+        return None
+    strikes = otm['strike_price'].to_numpy()
+    prices = otm['mid_price'].to_numpy()
+    dK = np.empty_like(strikes)
+    dK[0] = strikes[1] - strikes[0]
+    dK[-1] = strikes[-1] - strikes[-2]
+    dK[1:-1] = (strikes[2:] - strikes[:-2]) / 2
+    integral = np.sum(dK * prices)
+    variance = (2 * np.exp(r * tenor_years) / (tenor_years * forward ** 2)) * integral
+    return float(variance)
+
+
+# def compute_svix(filepath: str, freq: str = '60min', maturity: float = 30.0, r: float = 0.0) -> pd.Series:
+#     data = _load_and_resample(filepath, freq)
+#     target_days = float(maturity)
+#     out_index, out_values = [], []
+#     for ts, snap in data.groupby('timestamp'):
+#         forward = snap['underlying_price'].mean()
+#         if not np.isfinite(forward) or forward <= 0:
+#             continue
+#         tenors_days = (snap['expiration'] - ts).dt.total_seconds() / 86400.0
+#         snap = snap.assign(tenor_days=tenors_days)
+#         snap = snap[snap['tenor_days'] > 0]
+#         if snap.empty:
+#             continue
+#         expiries = sorted(snap['expiration'].unique())
+#
+#         def var_for_expiry(expiry):
+#             chain = snap[snap['expiration'] == expiry]
+#             tenor_years = chain['tenor_days'].iloc[0] / 360.0
+#             var = _svix_variance_for_slice(chain, forward, tenor_years, r)
+#             return tenor_years, var
+#
+#         below = [e for e in expiries if (e - ts).total_seconds() / 86400.0 <= target_days]
+#         above = [e for e in expiries if (e - ts).total_seconds() / 86400.0 > target_days]
+#         svix2 = None
+#         if below and above:
+#             T1, var1 = var_for_expiry(below[-1])
+#             T2, var2 = var_for_expiry(above[0])
+#             if var1 is not None and var2 is not None:
+#                 N1, N2, Nt = T1 * 360.0, T2 * 360.0, target_days
+#                 w = (N2 - Nt) / (N2 - N1)
+#                 total_var = w * (T1 * var1) + (1 - w) * (T2 * var2)
+#                 svix2 = total_var * (360.0 / target_days)
+#         else:
+#             nearest = min(expiries, key=lambda e: abs((e - ts).total_seconds() / 86400.0 - target_days))
+#             _, var = var_for_expiry(nearest)
+#             svix2 = var
+#         out_index.append(ts)
+#         out_values.append(np.sqrt(svix2) if svix2 is not None and svix2 > 0 else np.nan)
+#
+#     return pd.Series(out_values, index=pd.DatetimeIndex(out_index, name='timestamp'),
+#                      name=f"svix_{int(target_days)}d").sort_index()$$
+
+
+# def compute_svix(filepath: str, freq: str = '60min', maturities: tuple[float, ...] = (1.0, 7.0, 30.0),
+#                  r: float = 0.0) -> pd.DataFrame:
+#     data = _load_and_resample(filepath, freq)
+#     target_days_list = [float(m) for m in maturities]
+#     columns = [f"svix_{int(d)}d" for d in target_days_list]
+#     out_index, out_rows = [], []
+#     for ts, snap in data.groupby('timestamp'):
+#         forward = snap['underlying_price'].mean()
+#         if not np.isfinite(forward) or forward <= 0:
+#             continue
+#         tenors_days = (snap['expiration'] - ts).dt.total_seconds() / 86400.0
+#         snap = snap.assign(tenor_days=tenors_days)
+#         snap = snap[snap['tenor_days'] > 0]
+#         if snap.empty:
+#             continue
+#         expiries = sorted(snap['expiration'].unique())
+# 
+#         var_cache = {}
+#         def var_for_expiry(expiry):
+#             if expiry not in var_cache:
+#                 chain = snap[snap['expiration'] == expiry]
+#                 tenor_years = chain['tenor_days'].iloc[0] / 360.0
+#                 var = _svix_variance_for_slice(chain, forward, tenor_years, r)
+#                 var_cache[expiry] = (tenor_years, var)
+#             return var_cache[expiry]
+# 
+#         row = []
+#         for target_days in target_days_list:
+#             below = [e for e in expiries if (e - ts).total_seconds() / 86400.0 <= target_days]
+#             above = [e for e in expiries if (e - ts).total_seconds() / 86400.0 > target_days]
+#             svix2 = None
+#             if below and above:
+#                 T1, var1 = var_for_expiry(below[-1])
+#                 T2, var2 = var_for_expiry(above[0])
+#                 if var1 is not None and var2 is not None:
+#                     N1, N2, Nt = T1 * 360.0, T2 * 360.0, target_days
+#                     w = (N2 - Nt) / (N2 - N1)
+#                     total_var = w * (T1 * var1) + (1 - w) * (T2 * var2)
+#                     svix2 = total_var * (360.0 / target_days)
+#             elif expiries:
+#                 nearest = min(expiries, key=lambda e: abs((e - ts).total_seconds() / 86400.0 - target_days))
+#                 _, var = var_for_expiry(nearest)
+#                 svix2 = var
+#             row.append(np.sqrt(svix2) if svix2 is not None and svix2 > 0 else np.nan)
+#         out_index.append(ts)
+#         out_rows.append(row)
+#     return pd.DataFrame(out_rows,index=pd.DatetimeIndex(out_index, name='timestamp'), columns=columns,).sort_index()
+
+
+def compute_svix(filepath: str, freq: str = '60min', maturities: List[float] = [1.0, 7.0, 30.0],
+                 r: float = 0.0, vol_of_vol_window: int = 24) -> pd.DataFrame:
+    data = _load_and_resample(filepath, freq)
+    target_days_list = [float(m) for m in maturities]
+    columns = [f"svix_{int(d)}d" for d in target_days_list]
+    out_index, out_rows = [], []
+    for ts, snap in data.groupby('timestamp'):
+        forward = snap['underlying_price'].mean()
+        if not np.isfinite(forward) or forward <= 0:
+            continue
+        tenors_days = (snap['expiration'] - ts).dt.total_seconds() / 86400.0
+        snap = snap.assign(tenor_days=tenors_days)
+        snap = snap[snap['tenor_days'] > 0]
+        if snap.empty:
+            continue
+        expiries = sorted(snap['expiration'].unique())
+
+        var_cache = {}
+        def var_for_expiry(expiry):
+            if expiry not in var_cache:
+                chain = snap[snap['expiration'] == expiry]
+                tenor_years = chain['tenor_days'].iloc[0] / 360.0
+                var = _svix_variance_for_slice(chain, forward, tenor_years, r)
+                var_cache[expiry] = (tenor_years, var)
+            return var_cache[expiry]
+
+        row = []
+        for target_days in target_days_list:
+            below = [e for e in expiries if (e - ts).total_seconds() / 86400.0 <= target_days]
+            above = [e for e in expiries if (e - ts).total_seconds() / 86400.0 > target_days]
+            svix2 = None
+            if below and above:
+                T1, var1 = var_for_expiry(below[-1])
+                T2, var2 = var_for_expiry(above[0])
+                if var1 is not None and var2 is not None:
+                    N1, N2, Nt = T1 * 360.0, T2 * 360.0, target_days
+                    w = (N2 - Nt) / (N2 - N1)
+                    total_var = w * (T1 * var1) + (1 - w) * (T2 * var2)
+                    svix2 = total_var * (360.0 / target_days)
+            elif expiries:
+                nearest = min(expiries, key=lambda e: abs((e - ts).total_seconds() / 86400.0 - target_days))
+                _, var = var_for_expiry(nearest)
+                svix2 = var
+            row.append(np.sqrt(svix2) if svix2 is not None and svix2 > 0 else np.nan)
+        out_index.append(ts)
+        out_rows.append(row)
+
+    svix_df = pd.DataFrame(out_rows, index=pd.DatetimeIndex(out_index, name='timestamp'),
+                            columns=columns).sort_index()
+    periods_per_year = pd.Timedelta(days=360) / pd.Timedelta(freq)
+    log_changes = np.log(svix_df).diff()
+    volvol = log_changes.rolling(window=vol_of_vol_window, min_periods=2).std() * np.sqrt(periods_per_year)
+    volvol.columns = [f"{c}_vov" for c in columns]
+
+    return pd.concat([svix_df, volvol], axis=1)
 
 
 def add_drawdown_dummy(df: pl.DataFrame, freq: str, threshold: float = 0.20) -> pl.DataFrame:
@@ -47,67 +239,92 @@ class DataReader:
                                                            group_by='underlying_name').agg(
                 pl.col('log_returns').sum().alias('log_returns'))
         drawdown = add_drawdown_dummy(df=self._spot_data, freq=self._freq, threshold=drawdown_threshold)
-        self.drawdown = drawdown.select(['timestamp', 'drawdown_dummy']).collect().to_pandas().set_index('timestamp')
-        resampled_vols_spots = self._spot_data.sort(['underlying_name', 'timestamp'])
-        resampled_vols_spots = resampled_vols_spots.drop_nulls('log_returns')
-        resampled_vols_spots = \
-            resampled_vols_spots.group_by_dynamic(index_column='timestamp', every=self._freq, closed='left',
-                                                  label='left', group_by='underlying_name')
-        resampled_vols_spots = resampled_vols_spots.agg([(pl.col('log_returns') ** 2).sum().alias('rv'),
-                                                         (pl.col('log_returns') ** 4).sum().alias('vov')])
-        resampled_vols_spots = resampled_vols_spots.with_columns(
+        self.drawdown = drawdown.select(['timestamp', 'drawdown', 'drawdown_dummy']).collect().to_pandas()
+        self.drawdown = self.drawdown.set_index('timestamp')
+        self._resampled_vols_spots = self._spot_data.sort(['underlying_name', 'timestamp'])
+        self._resampled_vols_spots = self._resampled_vols_spots.drop_nulls('log_returns')
+        self._resampled_vols_spots = \
+            self._resampled_vols_spots.group_by_dynamic(index_column='timestamp', every=self._freq, closed='left',
+                                                        label='left', group_by='underlying_name')
+        self._resampled_vols_spots = self._resampled_vols_spots.agg([(pl.col('log_returns') ** 2).sum().alias('rv'),
+                                                                   (pl.col('log_returns') ** 4).sum().alias('vov')])
+        self._resampled_vols_spots = self._resampled_vols_spots.with_columns(
             [(pl.col('rv') * self._annualised_scaling_factor).alias('rv'),
              (((2.0 / 3.0) * pl.col('vov')).sqrt() * self._annualised_scaling_factor).alias('vov')]
         )
-        resampled_vols_spots = resampled_vols_spots.sort(['underlying_name', 'timestamp'])
+        self._resampled_vols_spots = self._resampled_vols_spots.sort(['underlying_name', 'timestamp'])
         ####################################### Aggregated Perps Features ##############################################
-        self._perp_data = \
-            pl.scan_parquet(
-                source=[f'{target_path}/*/*/perpetuals/{date.strftime(DATE_FORMAT)}' for date in self._date_range])
-        self._perp_data = \
-            self._perp_data.with_columns((pl.col('underlying_price').sub(pl.col('price'))).alias('perp_basis'))
-        self._perp_data = \
-            self._perp_data.with_columns(pl.col('perp_basis')/(pl.col('underlying_price')).alias('perp_basis'))
-        # self._spot_data = self._spot_data.sort(['underlying_name', 'timestamp'])
-        self._perp_data = self._perp_data.with_columns(
-            [pl.col('open_interest').log().diff().over('underlying_name').alias('open_interest_change'),
-             #pl.col('price').log().diff().over('underlying_name').alias('log_returns')
-            ])
-        self._perp_data = self._perp_data.sort(['underlying_name', 'timestamp'])
-        self._perp_data = self._perp_data.drop_nulls(['open_interest_change']) #, 'log_returns'
-        self._perp_data = \
-            self._perp_data.group_by_dynamic(index_column='timestamp', every=self._freq, closed='left', label='left',
-                                             group_by='underlying_name')
-        self._perp_data = \
-            self._perp_data.agg([(pl.col('open_interest_change') ** 2).sum().alias('open_interest_change_rv'),
-                                 (pl.col('open_interest_change') ** 4).sum().alias('open_interest_change_vov'),
-                                 #(pl.col('log_returns') ** 2).sum().alias('perps_rv'),
-                                 #(pl.col('log_returns') ** 4).sum().alias('perps_vov'),
-                                 (pl.col('perp_basis').mean()).alias('perp_basis')])
-        self._perp_data = self._perp_data.with_columns(
-            [(pl.col('open_interest_change_rv') * self._annualised_scaling_factor).alias('open_interest_change_rv'),
-             (((2.0 / 3.0) * pl.col('open_interest_change_vov')).sqrt() *
-              self._annualised_scaling_factor).alias('open_interest_change_vov')
-             #(pl.col('perps_rv') * self._annualised_scaling_factor).alias('perps_rv'),
-             #(((2.0 / 3.0) * pl.col('perps_vov')).sqrt() *
-              #self._annualised_scaling_factor).alias('perps_vov')
-             ]
-        )
-        self._perp_data = self._perp_data.sort(['underlying_name', 'timestamp'])
-        # self._perp_data = self._perp_data.group_by_dynamic(index_column='timestamp', every='1m').agg(
-        #     pl.col('open_interest_change').mean().alias('open_interest_change'))
-        # self._perp_data = self._perp_data.with_columns(['underlying_name', 'timestamp', 'open_interest'])
-        # self._perp_data = self._perp_data.sort(['timestamp'])
-        # self._perp_data = \
-        #     self._perp_data.group_by_dynamic(index_column='timestamp', every=self._freq,
-        #                                      closed='left', label='left').agg(pl.col('open_interest').sum())
-        # self._perp_data = self._perp_data.sort('timestamp')
-
-        ####################################### Aggregated SVIX Features ###############################################
-        ## TO BE ADDED
+        perp_paths = \
+            [Path(f'{self._target_path}/*/*/perpetuals/{date.strftime(DATE_FORMAT)}') for date in self._date_range]
+        perp_paths = [perp_path for perp_path in perp_paths if perp_path.exists()]
+        if len(perp_paths) == 0:
+            self._perp_data = None
+        else:
+            self._perp_data = pl.scan_parquet(source=perp_paths)
+            self._perp_data = \
+                self._perp_data.with_columns((pl.col('underlying_price').sub(pl.col('price'))).alias('perp_basis'))
+            self._perp_data = \
+                self._perp_data.with_columns(pl.col('perp_basis')/(pl.col('underlying_price')).alias('perp_basis'))
+            # self._spot_data = self._spot_data.sort(['underlying_name', 'timestamp'])
+            self._perp_data = self._perp_data.with_columns(
+                [pl.col('open_interest').log().diff().over('underlying_name').alias('open_interest_change'),
+                 #pl.col('price').log().diff().over('underlying_name').alias('log_returns')
+                ])
+            self._perp_data = self._perp_data.sort(['underlying_name', 'timestamp'])
+            self._perp_data = self._perp_data.drop_nulls(['open_interest_change']) #, 'log_returns'
+            self._perp_data = \
+                self._perp_data.group_by_dynamic(index_column='timestamp', every=self._freq, closed='left',
+                                                 label='left', group_by='underlying_name')
+            self._perp_data = \
+                self._perp_data.agg([(pl.col('open_interest_change') ** 2).sum().alias('open_interest_change_rv'),
+                                     (pl.col('open_interest_change') ** 4).sum().alias('open_interest_change_vov'),
+                                     #(pl.col('log_returns') ** 2).sum().alias('perps_rv'),
+                                     #(pl.col('log_returns') ** 4).sum().alias('perps_vov'),
+                                     (pl.col('perp_basis').mean()).alias('perp_basis')])
+            self._perp_data = self._perp_data.with_columns(
+                [(pl.col('open_interest_change_rv') * self._annualised_scaling_factor).alias('open_interest_change_rv'),
+                 (((2.0 / 3.0) * pl.col('open_interest_change_vov')).sqrt() *
+                  self._annualised_scaling_factor).alias('open_interest_change_vov')
+                 #(pl.col('perps_rv') * self._annualised_scaling_factor).alias('perps_rv'),
+                 #(((2.0 / 3.0) * pl.col('perps_vov')).sqrt() *
+                  #self._annualised_scaling_factor).alias('perps_vov')
+                 ]
+            )
+            self._perp_data = self._perp_data.sort(['underlying_name', 'timestamp'])
+            # self._perp_data = self._perp_data.group_by_dynamic(index_column='timestamp', every='1m').agg(
+            #     pl.col('open_interest_change').mean().alias('open_interest_change'))
+            # self._perp_data = self._perp_data.with_columns(['underlying_name', 'timestamp', 'open_interest'])
+            # self._perp_data = self._perp_data.sort(['timestamp'])
+            # self._perp_data = \
+            #     self._perp_data.group_by_dynamic(index_column='timestamp', every=self._freq,
+            #                                      closed='left', label='left').agg(pl.col('open_interest').sum())
+            # self._perp_data = self._perp_data.sort('timestamp')
+        ###################################### Individual Option Features ##############################################
+        self._svix = None
+        option_chain_paths = \
+            [path
+             for date in self._date_range
+             for path in Path(self._target_path).glob(f'*/*/options/{date.strftime(DATE_FORMAT)}')]
+        if len(option_chain_paths) > 0:
+            self._svix = dict()
+            for underlying_name in SYMBOLS[:1]:
+                symbol_option_chain_paths = \
+                    [option_chain_path for option_chain_path in option_chain_paths if underlying_name
+                     in option_chain_path.parts]
+                symbol_svix = []
+                for chain in symbol_option_chain_paths:
+                    symbol_svix.append(compute_svix(filepath=chain))
+                self._svix[underlying_name] = \
+                    pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
+                        pl.lit(underlying_name).alias('underlying_name')).lazy()
+            self._svix = pl.concat(self._svix.values())
+            self._svix = self._svix.sort('timestamp').group_by('timestamp').agg(pl.col(pl.Float64).mean())
         ############################################## Whole Network ###################################################
-        self._master_table = self._perp_data.join(resampled_vols_spots,
-                                                  on=['underlying_name', 'timestamp']).join(drawdown, on='timestamp')
+        self._master_table = self._resampled_vols_spots.join(self._svix, on='timestamp')
+        self._master_table = self._master_table.join(pl.from_dataframe(self.drawdown).lazy(), on='timestamp')
+        if self._perp_data is not None:
+            self._master_table = \
+                self._master_table.join(self._perp_data, on=['underlying_name', 'timestamp'], how='left')
         self.network_table = None
 
     @property
@@ -121,11 +338,26 @@ class DataReader:
     @uncertainty_type.setter
     def uncertainty_type(self, uncertainty_type: str) -> None:
         self._uncertainty_type = uncertainty_type
+        common_cols = ['timestamp', 'underlying_name']
+        if self._perp_data is not None:
+            common_cols.append('perp_basis')
+        if self._svix is not None:
+            svix_cols = [f"svix_{d}{ {'rv': '', 'vov': '_vov'}[uncertainty_type]}" for d in ['1d', '7d', '30d']]
+            common_cols = common_cols + svix_cols
         self.network_table = self._master_table.select(
-            ['timestamp', 'perp_basis', 'underlying_name'] +
-            [feature for feature in self._master_table.collect_schema().names() if uncertainty_type in feature]
-        )
+            common_cols + [feature for feature in self._master_table.collect_schema().names()
+                           if uncertainty_type in feature in feature and feature not in common_cols])
+        # self.network_table = self._master_table.select(
+        #     common_cols + [feature for feature in self._master_table.collect_schema().names()
+        #                    if (uncertainty_type in feature
+        #                        or (uncertainty_type == 'rv' and re.fullmatch(r'svix_[0-9]+d', feature)))])
 
 
 if __name__ == '__main__':
-    data_reader_obj = DataReader(target_path='./', start_date='2025-01-01', end_date='2025-01-08')
+    data_reader_obj = \
+        DataReader(target_path='.', start_date='2023-01-01', end_date='2023-01-08', drawdown_threshold=.40)
+    data_reader_obj.uncertainty_type = 'rv'
+    print(data_reader_obj.network_table.collect().head())
+    data_reader_obj.uncertainty_type = 'vov'
+    print(data_reader_obj.network_table.collect().head())
+    pdb.set_trace()
