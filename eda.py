@@ -1,24 +1,25 @@
 import pdb
 from io import StringIO
-
 import polars as pl
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
 import networkx as nx
 import torch
-import os
 from config import SYMBOLS, LABEL_AXIS_FONT_SIZE, WIDTH, HEIGHT, TITLE_FONT_SIZE, FEATURE_NAME_MAPPING, DATE_FORMAT
 from data_centre.DataProcessing import DataReader, add_drawdown_dummy
 import argparse
 import numpy as np
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import Union, Tuple
+from NetworkAnalysisTools.Models import transfer_entropy_matrix
+from data_centre.DataProcessing import compute_svix
+from pathlib import Path
+import re
 
-
-def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_type: str, freq: str) -> \
+def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_type: str, freq: str,
+                         drawdown_threshold: float) -> \
         Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame, str]]:
     annualised_scaling_factor = pd.to_timedelta('360D') // pd.to_timedelta('5min')
     tmp_path = f'{target_path}/*/{start_date[:4]}/{eda_type}'
@@ -34,7 +35,7 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
         tmp = tmp.sort(['underlying_name', 'timestamp'])
         tmp = tmp.group_by_dynamic(index_column='timestamp', every=freq, group_by='underlying_name')
         tmp = tmp.agg(pl.col('log_returns').sum().alias('log_returns'))
-        drawdown = add_drawdown_dummy(df=tmp, freq=freq, threshold=.10)
+        drawdown = add_drawdown_dummy(df=tmp, freq=freq, threshold=drawdown_threshold)
         drawdown = drawdown.select(['timestamp', 'drawdown', 'drawdown_dummy'])
         drawdown = drawdown.with_columns(pl.lit('').alias('underlying_name'))
         drawdown = drawdown.sort('underlying_name')
@@ -53,7 +54,39 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
         tmp = tmp.with_columns([(pl.col('rv') * annualised_scaling_factor).alias('rv'),
                                 (((2.0 / 3.0) * pl.col('vov')).sqrt() * annualised_scaling_factor).alias('vov')])
     elif eda_type == 'options':
-        return
+        svix = None
+        option_chain_paths = \
+            [path
+             for date in date_range
+             for path in Path(target_path).glob(f'*/*/options/{date.strftime(DATE_FORMAT)}')]
+        if len(option_chain_paths) > 0:
+            svix = dict()
+            for underlying_name in SYMBOLS[:1]:
+                symbol_option_chain_paths = \
+                    [option_chain_path for option_chain_path in option_chain_paths if underlying_name
+                     in option_chain_path.parts]
+                symbol_svix = []
+                for chain in symbol_option_chain_paths:
+                    symbol_svix.append(compute_svix(filepath=chain))
+                svix[underlying_name] = \
+                    pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
+                        pl.lit(underlying_name).alias('underlying_name')).lazy()
+            svix = pl.concat(svix.values())
+            svix = svix.sort('timestamp').group_by('timestamp').agg(pl.col(pl.Float64).mean())
+            svix = \
+                svix.unpivot(on=pl.col("^svix_.*$"), index=['timestamp'], variable_name='feature',
+                             value_name='values')
+            svix = \
+                svix.group_by('feature').agg(pl.col('values').count().alias('Total'),
+                                             pl.col('values').min().alias('Min'), pl.col('values').mean().alias('Mean'),
+                                             pl.col('values').max().alias('Max'))
+            svix = svix.with_columns(pl.col('feature').replace(FEATURE_NAME_MAPPING),
+                                     # pl.lit('').alias('underlying_name'),
+                                     # pl.lit('Options').alias('eda_type')
+                                     )
+            svix = svix.unpivot(index='feature', variable_name='level_2', value_name='')
+            svix = svix.with_columns(pl.lit('Options').alias('eda_type'))
+            svix = svix.collect().to_pandas()
     elif eda_type == 'perpetuals':
         tmp = tmp.with_columns(pl.col('underlying_name').str.replace('USDT', '/USDT').alias('underlying_name'))
         columns_mapping.update({'perp_basis': 'Basis'})
@@ -84,19 +117,24 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
              # pl.lit('Perps.').alias('feature')
              ]
         )
-    tmp = tmp.rename(columns_mapping)
-    tmp = tmp.unpivot(on=tmp.collect_schema().names()[2:], index=['underlying_name', 'timestamp'],
-                      variable_name='feature', value_name='value')
-    tmp = tmp.sort(['underlying_name', 'feature'])
-    tmp = tmp.group_by(['underlying_name', 'feature']).agg([pl.len().alias('Total'),
-                                                            pl.col('value').min().alias('Min'),
-                                                            pl.col('value').mean().alias('Mean'),
-                                                            pl.col('value').max().alias('Max')])
-    tmp = tmp.with_columns(pl.lit({'spot': 'Underlying',
-                                   'options': 'Options',
-                                   'perpetuals': 'Perps'}[eda_type]).alias('eda_type')).collect().to_pandas()
-    tmp = pd.pivot(tmp, index=['eda_type', 'feature'], columns='underlying_name',
-                   values=['Total', 'Min', 'Mean', 'Max']).swaplevel(axis=1, i=0, j=1)
+    try:
+        tmp = tmp.rename(columns_mapping)
+        tmp = tmp.unpivot(on=tmp.collect_schema().names()[2:], index=['underlying_name', 'timestamp'],
+                          variable_name='feature', value_name='value')
+        tmp = tmp.sort(['underlying_name', 'feature'])
+        tmp = tmp.group_by(['underlying_name', 'feature']).agg([pl.len().alias('Total'),
+                                                                pl.col('value').min().alias('Min'),
+                                                                pl.col('value').mean().alias('Mean'),
+                                                                pl.col('value').max().alias('Max')])
+        tmp = tmp.with_columns(pl.lit({'spot': 'Underlying',
+                                       # 'options': 'Options',
+                                       'perpetuals': 'Perps'}[eda_type]).alias('eda_type')).collect().to_pandas()
+        tmp = pd.pivot(tmp, index=['eda_type', 'feature'], columns='underlying_name',
+                       values=['Total', 'Min', 'Mean', 'Max']).swaplevel(axis=1, i=0, j=1)
+    except pl.exceptions.ColumnNotFoundError:
+        pass
+    except pl.exceptions.ComputeError:
+        pass
     if eda_type == 'spot':
         drawdown = drawdown.collect().to_pandas()
         drawdown = pd.pivot(drawdown, index=['eda_type', 'feature'], columns='underlying_name',
@@ -105,154 +143,300 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
         # tmp = pd.pivot(tmp, columns=['underlying_name', np.nan], values='value')
         # tmp = tmp.swaplevel(axis=1, i=0, j=1)
         return tmp, drawdown, eda_type
+    elif eda_type == 'options':
+        return svix, eda_type
     return tmp
     
         
-def eda_table(target_path: str, start_date: str, end_date: str, freq: str) -> None:
-    eda_types = ['spot', 'perpetuals']
+def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawdown_threshold: float) -> None:
+    eda_types = ['spot', 'options', 'perpetuals']
     eda_tables = []
     with ThreadPoolExecutor(max_workers=3) as executor:
         results = executor.map(lambda data_type: compute_eda_per_type(target_path, start_date, end_date, data_type,
-                                                                      freq), eda_types)
+                                                                      freq, drawdown_threshold), eda_types)
         for result in results:
             if isinstance(result, Tuple):
-                tmp, drawdown, _ = result
-                drawdown = drawdown.stack().reset_index([-2, -1])
-                drawdown = \
-                    [drawdown.assign(underlying_name=f'{underlying_name.replace("USDT", "/USDT")}') for underlying_name
-                     in SYMBOLS]
-                drawdown = pd.concat(drawdown).reset_index()
-                drawdown = pd.pivot(drawdown, index=['eda_type', 'feature'], columns=['underlying_name', 'level_2'],
-                                    values='')
-                result = pd.concat([tmp, drawdown])
+                if result[-1] == 'spot':
+                    tmp, drawdown, _ = result
+                    drawdown = drawdown.stack().reset_index([-2, -1])
+                    drawdown = \
+                        [drawdown.assign(underlying_name=f'{underlying_name.replace("USDT", "/USDT")}') for
+                         underlying_name in SYMBOLS]
+                    drawdown = pd.concat(drawdown).reset_index()
+                    drawdown = pd.pivot(drawdown, index=['eda_type', 'feature'], columns=['underlying_name', 'level_2'],
+                                        values='')
+                    result = pd.concat([tmp, drawdown])
+                elif result[-1] == 'options':
+                    svix, _ = result
+                    svix = [svix.assign(underlying_name=f'{underlying_name.replace("USDT", "/USDT")}') for
+                            underlying_name in SYMBOLS]
+                    svix = pd.concat(svix)
+                    result = pd.pivot(svix, index=['eda_type', 'feature'], columns=['underlying_name', 'level_2'],
+                                      values='')
             eda_tables.append(result)
     ############################################### Index ##############################################################
     underlying_idx = pd.MultiIndex.from_product([['Underlying'], ['RV', 'VoV']])
-    perps_idx = pd.MultiIndex.from_product([['Perps.'], ['RV', 'VoV', 'Basis']])
+    perps_idx = pd.MultiIndex.from_product([['Perps'], ['RV', 'VoV', 'Basis']])
+    options_idx = pd.MultiIndex.from_product([['Options'],
+                                              [f'Crypto SVIX<sub>0<span>&#10230;</span>{d}</sub>'
+                                               for d in ['1d', '1w', '1m']]+
+                                              [f'VoV Crypto SVIX<sub>0<span>&#10230;</span>{d}</sub>'
+                                               for d in ['1d', '1w', '1m']]])
     drawdown_idx = pd.MultiIndex.from_product([['Aggregated'], ['Drawdowns']])
     ############################################## Columns #############################################################
     columns_idx = pd.MultiIndex.from_product([['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT'],
                                               ['Total', 'Min', 'Mean', 'Max']])
-    master_eda_table = pd.concat(eda_tables)
-    master_eda_table = master_eda_table.loc[underlying_idx.append(perps_idx).append(drawdown_idx), columns_idx]
+    master_eda_table = \
+        pd.concat([eda_table.loc[:, columns_idx] for eda_table in eda_tables if isinstance(eda_table, pd.DataFrame)])
+    master_eda_table_idx = underlying_idx.append(options_idx).append(perps_idx).append(drawdown_idx)
+    master_eda_table_idx = master_eda_table_idx.intersection(master_eda_table.index)
+    master_eda_table = master_eda_table.loc[master_eda_table_idx, :]
     master_eda_table.index.names = ['', '']
     master_eda_table.columns.names = ['', '']
 
+    # def eda_to_latex(master_eda_table: pd.DataFrame) -> str:
+    #     markets = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT']
+    #     market_features = {'Underlying': ['RV', 'VoV'], 'Perps': ['RV', 'VoV', 'Basis']}
+    #     latex = StringIO()
+    #     latex.write(r'\begin{table}[H]' + '\n')
+    #     latex.write(r'\centering' + '\n')
+    #     latex.write(r'\normalsize' + '\n')
+    #     latex.write(r'\begin{tabular}{lllrrrr}' + '\n')
+    #     latex.write(r'\toprule' + '\n')
+    #     latex.write(r'Crypto Pair & Market & Feature & Total & Min & Mean & Max \\' + '\n')
+    #     latex.write(r'\midrule' + '\n')
+    #     for market_idx, market in enumerate(markets):
+    #         latex.write(rf'\multirow{{5}}{{*}}{{{market}}}' + '\n')
+    #         row_idx = 0
+    #         for market_type, features in market_features.items():
+    #             for feature_idx, feature in enumerate(features):
+    #                 try:
+    #                     row = master_eda_table.loc[(market_type, feature), market]
+    #                     total = row['Total']
+    #                     minimum = row['Min']
+    #                     mean = row['Mean']
+    #                     maximum = row['Max']
+    #                     values = (f'{total:,.2f}', f'{minimum: .2f}', f'{mean: .2f}', f'{maximum: .2f}')
+    #                     # Underlying
+    #                     if row_idx == 0:
+    #                         latex.write(rf'& \multirow{{2}}{{*}}{{{market_type}}}'
+    #                                     rf' & {feature}'
+    #                                     rf' & {values[0]} & {values[1]} & '
+    #                                     rf'{values[2]} & {values[3]} \\' + '\n')
+    #                     elif row_idx == 1:
+    #                         latex.write(rf'& & {feature}'
+    #                                     rf' & {values[0]} & {values[1]} & '
+    #                                     rf'{values[2]} & {values[3]} \\' + '\n')
+    #                         latex.write(r'\cline{2-7}' + '\n')
+    #                     # Perps.
+    #                     elif row_idx == 2:
+    #                         latex.write(rf'& \multirow{{3}}{{*}}{{{market_type}}}'
+    #                                     rf' & {feature}'
+    #                                     rf' & {values[0]} & {values[1]} & '
+    #                                     rf'{values[2]} & {values[3]} \\' + '\n')
+    #
+    #                     # Remaining Perps. rows
+    #                     else:
+    #                         latex.write(rf'& & {feature}'
+    #                                     rf' & {values[0]} & {values[1]} & '
+    #                                     rf'{values[2]} & {values[3]} \\' + '\n')
+    #                     row_idx += 1
+    #                 except KeyError:
+    #                     continue
+    #         latex.write(r'\midrule' + '\n')
+    #     # Aggregated Options
+    #     aggregated_options_idx = master_eda_table.index.get_level_values(0) == 'Options'
+    #     rows = master_eda_table.loc[aggregated_options_idx, "BTC/USDT"]
+    #
+    #     # def from_html_latex(feature: str) -> str:
+    #     #     match = re.search(r'(?P<prefix>.*?SVIX)<sub>0<span>&#10230;</span>(?P<maturity>[^<]+)</sub>', feature)
+    #     #     if match:
+    #     #         prefix = match.group('prefix')
+    #     #         maturity = match.group('maturity')
+    #     #         pdb.set_trace()
+    #     #         return rf"$\text{{{prefix}}}_{{0\rightarrow {maturity}}}$"
+    #     #     return feature
+    #     def from_html_latex(feature: str) -> str:
+    #         match = re.search(r'(?P<prefix>.*?SVIX)<sub>0<span>&#10230;</span>(?P<maturity>[^<]+)</sub>', feature)
+    #         if match:
+    #             prefix = match.group('prefix').replace('Crypto SVIX', 'CSVIX')
+    #             maturity = match.group('maturity')
+    #             return rf"$\text{{{prefix}}}_{{0\rightarrow {maturity}}}$"
+    #
+    #     # Aggregated Options
+    #     aggregated_options_idx = master_eda_table.index.get_level_values(0) == 'Options'
+    #     rows = master_eda_table.loc[aggregated_options_idx, 'BTC/USDT']
+    #     for idx, feature in enumerate(rows.index.get_level_values(1)):
+    #         row = rows.loc[rows.index.get_level_values(1) == feature, :].iloc[0]
+    #         if idx == 0:
+    #             latex.write(
+    #                 rf'\multirow{{6}}{{*}}{{}}'
+    #                 rf' & \multirow{{6}}{{*}}{{Options}}'
+    #                 rf' & {from_html_latex(feature)}'
+    #                 rf' & {row["Total"]:,.0f}'
+    #                 rf' & {row["Min"]:.2f}'
+    #                 rf' & {row["Mean"]:.2f}'
+    #                 rf' & {row["Max"]:.2f} \\'
+    #                 '\n'
+    #             )
+    #         else:
+    #             latex.write(
+    #                 rf' & '
+    #                 rf' & {from_html_latex(feature)}'
+    #                 rf' & {row["Total"]:,.0f}'
+    #                 rf' & {row["Min"]:.2f}'
+    #                 rf' & {row["Mean"]:.2f}'
+    #                 rf' & {row["Max"]:.2f} \\'
+    #                 '\n'
+    #             )
+    #     # Aggregated Drawdowns
+    #     row = master_eda_table.loc[('Aggregated', 'Drawdowns'), 'BTC/USDT']
+    #     total = row['Total']
+    #     minimum = row['Min']
+    #     mean = row['Mean']
+    #     maximum = row['Max']
+    #     latex.write(r'\multirow{1}{*}{}'
+    #                 r' & Aggregated & Drawdowns'
+    #                 rf' & {total:,.2f}'
+    #                 rf' & {minimum: .2f}'
+    #                 rf' & {mean: .2f}'
+    #                 rf' & {maximum: .2f} \\'+ '\n')
+    #     latex.write(r'\bottomrule' + '\n')
+    #     latex.write(r'\end{tabular}' + '\n')
+    #     latex.write(r'\end{table}' + '\n')
+    #     return latex.getvalue()
     def eda_to_latex(master_eda_table: pd.DataFrame) -> str:
         markets = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT']
-        market_features = {'Underlying': ['RV', 'VoV'], 'Perps.': ['RV', 'VoV', 'Basis']}
+        market_features = {'Underlying': ['RV', 'VoV'], 'Perps': ['RV', 'VoV', 'Basis']}
+        underlying_block_height = (master_eda_table.index.get_level_values(0) == 'Underlying').sum()
+        perps_block_height = (master_eda_table.index.get_level_values(0) == 'Pers').sum()
+        market_block_height = underlying_block_height + perps_block_height
         latex = StringIO()
         latex.write(r'\begin{table}[H]' + '\n')
         latex.write(r'\centering' + '\n')
         latex.write(r'\normalsize' + '\n')
         latex.write(r'\begin{tabular}{lllrrrr}' + '\n')
         latex.write(r'\toprule' + '\n')
-        latex.write(r'Crypto Pair & Market & Feature & Total & Min & Mean & Max \\' + '\n')
+        latex.write(r'Crypto Pair & Market & Feature & Total & Min & Mean & Max \\'+ '\n')
         latex.write(r'\midrule' + '\n')
         for market_idx, market in enumerate(markets):
-            latex.write(rf'\multirow{{5}}{{*}}{{{market}}}' + '\n')
             row_idx = 0
             for market_type, features in market_features.items():
-                for feature_idx, feature in enumerate(features):
-                    row = master_eda_table.loc[(market_type, feature), market]
-                    total = row['Total']
-                    minimum = row['Min']
-                    mean = row['Mean']
-                    maximum = row['Max']
-                    values = (f'{total:,.2f}', f'{minimum: .2f}', f'{mean: .2f}', f'{maximum: .2f}')
-                    # Underlying
+                for feature in features:
+                    try:
+                        row = master_eda_table.loc[(market_type, feature), market]
+                        total = row['Total']
+                        minimum = row['Min']
+                        mean = row['Mean']
+                        maximum = row['Max']
+                        values = (
+                            f'{total:,.2f}',
+                            f'{minimum:.2f}',
+                            f'{mean:.2f}',
+                            f'{maximum:.2f}'
+                        )
+                    except KeyError:
+                        continue
+                    # First row of the market
                     if row_idx == 0:
-                        latex.write(rf'& \multirow{{2}}{{*}}{{{market_type}}}'
-                                    rf' & {feature}'
-                                    rf' & {values[0]} & {values[1]} & '
-                                    rf'{values[2]} & {values[3]} \\' + '\n')
+                        latex.write(
+                            rf'\multirow{{{market_block_height}}}{{*}}{{{market}}}'
+                            rf' & \multirow{{2}}{{*}}{{{market_type}}}'
+                            rf' & {feature}'
+                            rf' & {values[0]}'
+                            rf' & {values[1]}'
+                            rf' & {values[2]}'
+                            rf' & {values[3]} \\'
+                            '\n'
+                        )
+                    # Second Underlying row
                     elif row_idx == 1:
-                        latex.write(rf'& & {feature}'
-                                    rf' & {values[0]} & {values[1]} & '
-                                    rf'{values[2]} & {values[3]} \\' + '\n')
+                        latex.write(
+                            rf'& & {feature}'
+                            rf' & {values[0]}'
+                            rf' & {values[1]}'
+                            rf' & {values[2]}'
+                            rf' & {values[3]} \\'
+                            '\n'
+                        )
                         latex.write(r'\cline{2-7}' + '\n')
-                    # Perps.
+                    # First Perps row
                     elif row_idx == 2:
-                        latex.write(rf'& \multirow{{3}}{{*}}{{{market_type}}}'
-                                    rf' & {feature}'
-                                    rf' & {values[0]} & {values[1]} & '
-                                    rf'{values[2]} & {values[3]} \\' + '\n')
-
-                    # Remaining Perps. rows
+                        latex.write(
+                            rf'& \multirow{{3}}{{*}}{{{market_type}}}'
+                            rf' & {feature}'
+                            rf' & {values[0]}'
+                            rf' & {values[1]}'
+                            rf' & {values[2]}'
+                            rf' & {values[3]} \\'
+                            '\n'
+                        )
+                    # Remaining Perps rows
                     else:
-                        latex.write(rf'& & {feature}'
-                                    rf' & {values[0]} & {values[1]} & '
-                                    rf'{values[2]} & {values[3]} \\' + '\n')
+                        latex.write(
+                            rf'& & {feature}'
+                            rf' & {values[0]}'
+                            rf' & {values[1]}'
+                            rf' & {values[2]}'
+                            rf' & {values[3]} \\'
+                            '\n'
+                        )
                     row_idx += 1
-            latex.write(r'\midrule' + '\n')
+            # Separate markets
+            if market_idx < len(markets) - 1:
+                latex.write(r'\midrule' + '\n')
+        # Aggregated Options
+        def from_html_latex(feature: str) -> str:
+            match = re.search(r'(?P<prefix>.*?SVIX)<sub>0<span>&#10230;</span>(?P<maturity>[^<]+)</sub>', feature)
+            if match:
+                prefix = match.group('prefix').replace('Crypto SVIX', 'cSVIX')
+                maturity = match.group('maturity')
+                return rf'$\text{{{prefix}}}_{{0\rightarrow {maturity}}}$'
+            return feature
+        aggregated_options_idx = master_eda_table.index.get_level_values(0) == 'Options'
+        rows = master_eda_table.loc[aggregated_options_idx, 'BTC/USDT']
+        features = rows.index.get_level_values(1)
+        for idx, feature in enumerate(features):
+            row = rows.loc[rows.index.get_level_values(1) == feature, :].iloc[0]
+            if idx == 0:
+                latex.write(
+                    rf'& \multirow{{6}}{{*}}{{Options}}'
+                    rf' & {from_html_latex(feature)}'
+                    rf' & {row["Total"]:,.0f}'
+                    rf' & {row["Min"]:.2f}'
+                    rf' & {row["Mean"]:.2f}'
+                    rf' & {row["Max"]:.2f} \\'
+                    '\n'
+                )
+            else:
+                latex.write(
+                    rf'& & {from_html_latex(feature)}'
+                    rf' & {row["Total"]:,.0f}'
+                    rf' & {row["Min"]:.2f}'
+                    rf' & {row["Mean"]:.2f}'
+                    rf' & {row["Max"]:.2f} \\'
+                    '\n'
+                )
+        latex.write(r'\midrule' + '\n')
         # Aggregated Drawdowns
-        row = master_eda_table.loc[('Aggregated', 'Drawdowns'), 'BTC/USDT']
-        total = row['Total']
-        minimum = row['Min']
-        mean = row['Mean']
-        maximum = row['Max']
-        latex.write(r'\multirow{1}{*}{}'
-                    r' & Aggregated & Drawdowns'
-                    rf' & {total:,.2f}'
-                    rf' & {minimum: .2f}'
-                    rf' & {mean: .2f}'
-                    rf' & {maximum: .2f} \\'+ '\n')
+        row = master_eda_table.loc[
+            ('Aggregated', 'Drawdowns'),
+            'BTC/USDT'
+        ]
+        latex.write(
+            r'& Aggregated & Drawdowns'
+            rf' & {row["Total"]:,.2f}'
+            rf' & {row["Min"]:.2f}'
+            rf' & {row["Mean"]:.2f}'
+            rf' & {row["Max"]:.2f} \\'
+            '\n'
+        )
         latex.write(r'\bottomrule' + '\n')
         latex.write(r'\end{tabular}' + '\n')
         latex.write(r'\end{table}' + '\n')
         return latex.getvalue()
     print(eda_to_latex(master_eda_table))
-
-
-def transfer_entropy_matrix(df: pd.DataFrame, n_bins: int = 5, lag: int = 1) -> pd.DataFrame:
-    data = df.copy()
-    if isinstance(data.columns, pd.MultiIndex):
-        data.columns = ['_'.join(str(x) for x in col if str(x) != '') for col in data.columns]
-    data = data.select_dtypes(include=np.number)
-    discrete = pd.DataFrame(index=data.index)
-    for col in data.columns:
-        x = data[col]
-        valid = x.dropna()
-        try:
-            bins = pd.qcut(valid, q=n_bins, labels=False, duplicates='drop')
-            discrete.loc[valid.index, col] = bins
-        except ValueError:
-            ranks = valid.rank(method='average')
-            discrete.loc[valid.index, col] = pd.qcut(ranks, q=n_bins, labels=False, duplicates='drop')
-    discrete = discrete.astype('Int64')
-    variables = discrete.columns
-    n_variables = len(variables)
-    te_matrix = np.zeros((n_variables, n_variables), dtype=float)
-
-    def conditional_mutual_information(x, y, z):
-        table_xyz = pd.DataFrame({'x': x, 'y': y, 'z': z}).dropna().value_counts().rename('count')
-        if len(table_xyz) == 0:
-            return np.nan
-        total = table_xyz.sum()
-        p_xyz = table_xyz / total
-        p_xz = table_xyz.groupby(level=['x', 'z']).sum() / total
-        p_yz = table_xyz.groupby(level=['y', 'z']).sum() / total
-        p_z = table_xyz.groupby(level=['z']).sum() / total
-        te = 0.0
-        for (xi, yi, zi), pxyz in p_xyz.items():
-            pxz = p_xz.loc[(xi, zi)]
-            pyz = p_yz.loc[(yi, zi)]
-            pz = p_z.loc[zi]
-            te += pxyz * np.log((pxyz * pz) / (pxz * pyz))
-        return float(te)
-    for i, source in enumerate(variables):
-        for j, target in enumerate(variables):
-            if i == j:
-                continue
-            target_t = discrete[target]
-            target_lag = target_t.shift(lag)
-            source_lag = discrete[source].shift(lag)
-            valid = pd.concat([target_t.rename('target'), source_lag.rename('source'), target_lag.rename('target_lag')],
-                              axis=1).dropna()
-            te_matrix[i, j] = conditional_mutual_information(valid['target'].astype(int),
-                                                             valid['source'].astype(int),
-                                                             valid['target_lag'].astype(int))
-    return pd.DataFrame(te_matrix, index=variables, columns=variables)
+    pdb.set_trace()
 
 
 def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = 3, show_legend: bool = True):
@@ -372,21 +556,24 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Script handling the modelling and the training of our '
                                                  'market simulator and our RL agent.')
     parser.add_argument('--target_path', type=str, help='Target directory to read data from.', default='./data_centre')
-    parser.add_argument('--crash_date', help='Crash date to use to display network visually', default='2025-10-10',
+    parser.add_argument('--crash_date', help='Crash date to use to display network visually', default='2023-01-01',
                         type=str)
     parser.add_argument('--non_crash_date', help='Non crash date to use to display network visually',
-                        default='2025-06-01', type=str)
-    parser.add_argument('--start_date', help='Start date', default='2025-01-01', type=str)
-    parser.add_argument('--end_date', help='End date', default='2026-01-01', type=str)
+                        default='2023-01-02', type=str)
+    parser.add_argument('--start_date', help='Start date', default='2023-01-01', type=str)
+    parser.add_argument('--end_date', help='End date', default='2023-01-08', type=str)
     parser.add_argument('--freq', help='Granularity to use for EDA', default='1h', type=str)
-    parser.add_argument('--eda_type', help='Type of EDA to generate', default='visuals', type=str)
+    parser.add_argument('--eda_type', help='Type of EDA to generate', default='table', type=str)
     parser.add_argument('--te_lags', help='Number of lags to use for computing TE', default=6, type=int)
+    parser.add_argument('--drawdown_threshold', help='Threshold to use to determine a drawdown', default=.33,
+                        type=float)
     args = args = parser.parse_args()
     if args.eda_type == 'table':
-        eda_table(args.target_path, args.start_date, args.end_date, args.freq)
+        eda_table(args.target_path, args.start_date, args.end_date, args.freq, args.drawdown_threshold)
     elif args.eda_type == 'visuals':
-        data_reader_obj = DataReader(target_path=args.target_path, start_date='2025-01-01', end_date='2026-01-01',
-                                     freq=args.freq, drawdown_threshold=.15)
+        svix_cols = {'rv': ['svix_1d', 'svix_30d', 'svix_7d'], 'vov': ['svix_1d_vov', 'svix_30d_vov', 'svix_7d_vov']}
+        data_reader_obj = DataReader(target_path=args.target_path, start_date='2023-01-01', end_date='2023-01-08',
+                                     freq=args.freq, drawdown_threshold=args.drawdown_threshold)
         figure_title = {'rv': 'Realised Volatility', 'vov': 'Volatility-of-Volatility'}
         for col, uncertainty_type in enumerate(['rv', 'vov']):
             fig = make_subplots(rows=3, cols=4, specs=[[{'colspan': 2}, None, {'colspan': 2}, None],
@@ -399,6 +586,13 @@ if __name__ == '__main__':
             network_table = \
                 network_table.stack().reset_index([0, -1]).rename(columns={'level_2': 'features', 0: 'values'})
             network_table = pd.pivot(network_table, columns=['underlying_name', 'features'], values='values')
+            market_features = \
+                network_table.loc[:, network_table.columns.get_level_values(1).isin(svix_cols[uncertainty_type])]
+            market_features = market_features.T.groupby(level=1).last().T
+            market_features.columns = pd.MultiIndex.from_product([[''], svix_cols[uncertainty_type]])
+            network_table = network_table.drop(level=1, columns= svix_cols[uncertainty_type])
+            network_table = pd.concat([market_features, network_table], axis=1)
+            network_table = network_table.ffill().bfill()
             ############################################################################################################
             # Spectral Radius Visualisation
             ############################################################################################################
@@ -456,11 +650,12 @@ if __name__ == '__main__':
             for row, date in enumerate([args.crash_date, args.non_crash_date]):
                 tmp_network_table = network_table.loc[network_table.index.normalize() == date, :]
                 transfer_entropy_table = transfer_entropy_matrix(tmp_network_table, lag=args.te_lags)
+                pdb.set_trace()
                 labels = transfer_entropy_table.index.tolist()
                 labels = ['/USDT<br>'.join(label.split("USDT_")) for label in labels]
                 labels = \
-                    list(map(lambda x: x.split('<br>')[0] + ' ' + FEATURE_NAME_MAPPING[x.split('<br>')[-1]],
-                             labels))
+                    list(map(lambda x: x.split('<br>')[0] + ' ' + FEATURE_NAME_MAPPING[x.split('<br>')[-1]]
+                             if 'svix' not in x else FEATURE_NAME_MAPPING[x], labels))
                 transfer_entropy_table.index = labels
                 transfer_entropy_table.columns = labels
                 tmp_network_centered = tmp_network_table - tmp_network_table.mean()
@@ -498,8 +693,8 @@ if __name__ == '__main__':
                 for trace in te_fig.data:
                     fig.add_trace(trace, row=row+1, col=1)
                 fig.update_xaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, row=row+1, col=1)
-                fig.update_yaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, scaleanchor='x',
-                                 scaleratio=1, row=row+1, col=1)
+                fig.update_yaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, row=row+1, col=1)
+                #, scaleanchor='x3',scaleratio=1,
                 add_subfig_annotations(fig, annotations, row=row + 1, col=1)
                 fig.update_layout(title=dict(text=(
                     f'Network Structure and Spectral-Radius Visualisation of {figure_title[uncertainty_type]}'),
