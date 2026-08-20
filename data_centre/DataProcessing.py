@@ -15,6 +15,21 @@ from config import REQUIRED_COLUMNS
 from typing import List
 
 
+# def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
+#     df = pd.read_parquet(filepath)
+#     missing = set(REQUIRED_COLUMNS) - set(df.columns)
+#     if missing:
+#         raise ValueError(f"Input file is missing required columns: {missing}")
+#     if 'mid_price' not in df.columns:
+#         df['mid_price'] = (df['bid_price'] + df['ask_price']) / 2
+#     df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True)
+#     df['expiration'] = pd.to_datetime(df['expiration'], utc=True)
+#     keep = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'mid_price']
+#     df = df[keep].set_index("timestamp").sort_index()
+#     resampled = df.groupby('symbol', group_keys=True).resample(freq).last().groupby(level='symbol')
+#     resampled = resampled.ffill().dropna(subset=['mid_price', 'underlying_price', 'strike_price', 'expiration'])
+#     resampled = resampled.reset_index()
+#     return resampled
 def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
     df = pd.read_parquet(filepath)
     missing = set(REQUIRED_COLUMNS) - set(df.columns)
@@ -25,9 +40,12 @@ def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
     df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True)
     df['expiration'] = pd.to_datetime(df['expiration'], utc=True)
     keep = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'mid_price']
-    df = df[keep].set_index("timestamp").sort_index()
-    resampled = df.groupby('symbol', group_keys=True).resample(freq).last().groupby(level='symbol')
-    resampled = resampled.ffill().dropna(subset=['mid_price', 'underlying_price', 'strike_price', 'expiration'])
+    df = df[keep].set_index('timestamp').sort_index()
+    resampled = df.groupby('symbol', group_keys=True).resample(freq).last()
+    if 'symbol' in resampled.columns:
+        resampled = resampled.drop(columns='symbol')
+    resampled = resampled.groupby(level='symbol').ffill()
+    resampled = resampled.dropna(subset=['mid_price', 'underlying_price', 'strike_price', 'expiration'])
     resampled = resampled.reset_index()
     return resampled
 
