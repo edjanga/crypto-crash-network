@@ -18,6 +18,7 @@ from data_centre.DataProcessing import compute_svix
 from pathlib import Path
 import re
 
+
 def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_type: str, freq: str,
                          drawdown_threshold: float) -> \
         Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame, str]]:
@@ -168,11 +169,12 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
                     result = pd.concat([tmp, drawdown])
                 elif result[-1] == 'options':
                     svix, _ = result
-                    svix = [svix.assign(underlying_name=f'{underlying_name.replace("USDT", "/USDT")}') for
-                            underlying_name in SYMBOLS]
-                    svix = pd.concat(svix)
-                    result = pd.pivot(svix, index=['eda_type', 'feature'], columns=['underlying_name', 'level_2'],
-                                      values='')
+                    if svix is not None:
+                        svix = [svix.assign(underlying_name=f'{underlying_name.replace("USDT", "/USDT")}') for
+                                underlying_name in SYMBOLS]
+                        svix = pd.concat(svix)
+                        result = pd.pivot(svix, index=['eda_type', 'feature'], columns=['underlying_name', 'level_2'],
+                                          values='')
             eda_tables.append(result)
     ############################################### Index ##############################################################
     underlying_idx = pd.MultiIndex.from_product([['Underlying'], ['RV', 'VoV']])
@@ -301,7 +303,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
             else:
                 latex.write(
                     rf'& & {from_html_latex(feature)}'
-                    rf' & {row["Total"]:,.0f}'
+                    rf' & {row["Total"]:,.2f}'
                     rf' & {row["Min"]:.2f}'
                     rf' & {row["Mean"]:.2f}'
                     rf' & {row["Max"]:.2f} \\'
@@ -451,14 +453,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Script handling the modelling and the training of our '
                                                  'market simulator and our RL agent.')
     parser.add_argument('--target_path', type=str, help='Target directory to read data from.', default='./data_centre')
-    parser.add_argument('--crash_date', help='Crash date to use to display network visually', default='2023-01-01',
+    parser.add_argument('--crash_date', help='Crash date to use to display network visually', default='2026-01-02',
                         type=str)
     parser.add_argument('--non_crash_date', help='Non crash date to use to display network visually',
-                        default='2023-01-02', type=str)
-    parser.add_argument('--start_date', help='Start date', default='2023-01-01', type=str)
-    parser.add_argument('--end_date', help='End date', default='2023-01-08', type=str)
+                        default='2026-01-05', type=str)
+    parser.add_argument('--start_date', help='Start date', default='2026-01-01', type=str)
+    parser.add_argument('--end_date', help='End date', default='2026-01-06', type=str)
     parser.add_argument('--freq', help='Granularity to use for EDA', default='1h', type=str)
-    parser.add_argument('--eda_type', help='Type of EDA to generate', default='table', type=str)
+    parser.add_argument('--eda_type', help='Type of EDA to generate', default='visuals', type=str)
     parser.add_argument('--te_lags', help='Number of lags to use for computing TE', default=6, type=int)
     parser.add_argument('--drawdown_threshold', help='Threshold to use to determine a drawdown', default=.33,
                         type=float)
@@ -467,7 +469,7 @@ if __name__ == '__main__':
         eda_table(args.target_path, args.start_date, args.end_date, args.freq, args.drawdown_threshold)
     elif args.eda_type == 'visuals':
         svix_cols = {'rv': ['svix_1d', 'svix_30d', 'svix_7d'], 'vov': ['svix_1d_vov', 'svix_30d_vov', 'svix_7d_vov']}
-        data_reader_obj = DataReader(target_path=args.target_path, start_date='2023-01-01', end_date='2023-01-08',
+        data_reader_obj = DataReader(target_path=args.target_path, start_date='2026-01-01', end_date='2026-01-08',
                                      freq=args.freq, drawdown_threshold=args.drawdown_threshold)
         figure_title = {'rv': 'Realised Volatility', 'vov': 'Volatility-of-Volatility'}
         for col, uncertainty_type in enumerate(['rv', 'vov']):
