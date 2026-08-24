@@ -15,21 +15,10 @@ from config import REQUIRED_COLUMNS
 from typing import List
 
 
-# def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
-#     df = pd.read_parquet(filepath)
-#     missing = set(REQUIRED_COLUMNS) - set(df.columns)
-#     if missing:
-#         raise ValueError(f"Input file is missing required columns: {missing}")
-#     if 'mid_price' not in df.columns:
-#         df['mid_price'] = (df['bid_price'] + df['ask_price']) / 2
-#     df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True)
-#     df['expiration'] = pd.to_datetime(df['expiration'], utc=True)
-#     keep = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'mid_price']
-#     df = df[keep].set_index("timestamp").sort_index()
-#     resampled = df.groupby('symbol', group_keys=True).resample(freq).last().groupby(level='symbol')
-#     resampled = resampled.ffill().dropna(subset=['mid_price', 'underlying_price', 'strike_price', 'expiration'])
-#     resampled = resampled.reset_index()
-#     return resampled
+def _standardise_timestamp(df: pl.LazyFrame | pl.DataFrame) -> pl.LazyFrame | pl.DataFrame:
+    return df.with_columns(pl.col('timestamp').cast(pl.Datetime('ms', time_zone='UTC')))
+
+
 def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
     df = pd.read_parquet(filepath)
     missing = set(REQUIRED_COLUMNS) - set(df.columns)
@@ -68,98 +57,6 @@ def _svix_variance_for_slice(chain: pd.DataFrame, forward: float, tenor_years: f
     integral = np.sum(dK * prices)
     variance = (2 * np.exp(r * tenor_years) / (tenor_years * forward ** 2)) * integral
     return float(variance)
-
-
-# def compute_svix(filepath: str, freq: str = '60min', maturity: float = 30.0, r: float = 0.0) -> pd.Series:
-#     data = _load_and_resample(filepath, freq)
-#     target_days = float(maturity)
-#     out_index, out_values = [], []
-#     for ts, snap in data.groupby('timestamp'):
-#         forward = snap['underlying_price'].mean()
-#         if not np.isfinite(forward) or forward <= 0:
-#             continue
-#         tenors_days = (snap['expiration'] - ts).dt.total_seconds() / 86400.0
-#         snap = snap.assign(tenor_days=tenors_days)
-#         snap = snap[snap['tenor_days'] > 0]
-#         if snap.empty:
-#             continue
-#         expiries = sorted(snap['expiration'].unique())
-#
-#         def var_for_expiry(expiry):
-#             chain = snap[snap['expiration'] == expiry]
-#             tenor_years = chain['tenor_days'].iloc[0] / 360.0
-#             var = _svix_variance_for_slice(chain, forward, tenor_years, r)
-#             return tenor_years, var
-#
-#         below = [e for e in expiries if (e - ts).total_seconds() / 86400.0 <= target_days]
-#         above = [e for e in expiries if (e - ts).total_seconds() / 86400.0 > target_days]
-#         svix2 = None
-#         if below and above:
-#             T1, var1 = var_for_expiry(below[-1])
-#             T2, var2 = var_for_expiry(above[0])
-#             if var1 is not None and var2 is not None:
-#                 N1, N2, Nt = T1 * 360.0, T2 * 360.0, target_days
-#                 w = (N2 - Nt) / (N2 - N1)
-#                 total_var = w * (T1 * var1) + (1 - w) * (T2 * var2)
-#                 svix2 = total_var * (360.0 / target_days)
-#         else:
-#             nearest = min(expiries, key=lambda e: abs((e - ts).total_seconds() / 86400.0 - target_days))
-#             _, var = var_for_expiry(nearest)
-#             svix2 = var
-#         out_index.append(ts)
-#         out_values.append(np.sqrt(svix2) if svix2 is not None and svix2 > 0 else np.nan)
-#
-#     return pd.Series(out_values, index=pd.DatetimeIndex(out_index, name='timestamp'),
-#                      name=f"svix_{int(target_days)}d").sort_index()$$
-
-
-# def compute_svix(filepath: str, freq: str = '60min', maturities: tuple[float, ...] = (1.0, 7.0, 30.0),
-#                  r: float = 0.0) -> pd.DataFrame:
-#     data = _load_and_resample(filepath, freq)
-#     target_days_list = [float(m) for m in maturities]
-#     columns = [f"svix_{int(d)}d" for d in target_days_list]
-#     out_index, out_rows = [], []
-#     for ts, snap in data.groupby('timestamp'):
-#         forward = snap['underlying_price'].mean()
-#         if not np.isfinite(forward) or forward <= 0:
-#             continue
-#         tenors_days = (snap['expiration'] - ts).dt.total_seconds() / 86400.0
-#         snap = snap.assign(tenor_days=tenors_days)
-#         snap = snap[snap['tenor_days'] > 0]
-#         if snap.empty:
-#             continue
-#         expiries = sorted(snap['expiration'].unique())
-# 
-#         var_cache = {}
-#         def var_for_expiry(expiry):
-#             if expiry not in var_cache:
-#                 chain = snap[snap['expiration'] == expiry]
-#                 tenor_years = chain['tenor_days'].iloc[0] / 360.0
-#                 var = _svix_variance_for_slice(chain, forward, tenor_years, r)
-#                 var_cache[expiry] = (tenor_years, var)
-#             return var_cache[expiry]
-# 
-#         row = []
-#         for target_days in target_days_list:
-#             below = [e for e in expiries if (e - ts).total_seconds() / 86400.0 <= target_days]
-#             above = [e for e in expiries if (e - ts).total_seconds() / 86400.0 > target_days]
-#             svix2 = None
-#             if below and above:
-#                 T1, var1 = var_for_expiry(below[-1])
-#                 T2, var2 = var_for_expiry(above[0])
-#                 if var1 is not None and var2 is not None:
-#                     N1, N2, Nt = T1 * 360.0, T2 * 360.0, target_days
-#                     w = (N2 - Nt) / (N2 - N1)
-#                     total_var = w * (T1 * var1) + (1 - w) * (T2 * var2)
-#                     svix2 = total_var * (360.0 / target_days)
-#             elif expiries:
-#                 nearest = min(expiries, key=lambda e: abs((e - ts).total_seconds() / 86400.0 - target_days))
-#                 _, var = var_for_expiry(nearest)
-#                 svix2 = var
-#             row.append(np.sqrt(svix2) if svix2 is not None and svix2 > 0 else np.nan)
-#         out_index.append(ts)
-#         out_rows.append(row)
-#     return pd.DataFrame(out_rows,index=pd.DatetimeIndex(out_index, name='timestamp'), columns=columns,).sort_index()
 
 
 def compute_svix(filepath: str, freq: str = '60min', maturities: List[float] = [1.0, 7.0, 30.0],
@@ -208,27 +105,29 @@ def compute_svix(filepath: str, freq: str = '60min', maturities: List[float] = [
             row.append(np.sqrt(svix2) if svix2 is not None and svix2 > 0 else np.nan)
         out_index.append(ts)
         out_rows.append(row)
-
-    svix_df = pd.DataFrame(out_rows, index=pd.DatetimeIndex(out_index, name='timestamp'),
-                            columns=columns).sort_index()
+    svix_df = pd.DataFrame(out_rows, index=pd.DatetimeIndex(out_index, name='timestamp'), columns=columns).sort_index()
     periods_per_year = pd.Timedelta(days=360) / pd.Timedelta(freq)
     log_changes = np.log(svix_df).diff()
     volvol = log_changes.rolling(window=vol_of_vol_window, min_periods=2).std() * np.sqrt(periods_per_year)
-    volvol.columns = [f"{c}_vov" for c in columns]
-
+    volvol.columns = [f'{c}_vov' for c in columns]
     return pd.concat([svix_df, volvol], axis=1)
 
 
-def add_drawdown_dummy(df: pl.DataFrame, freq: str, threshold: float = 0.20) -> pl.DataFrame:
+def add_drawdown_dummy(df: pl.DataFrame, freq: str, threshold: float = 0.20,
+                       quantile_window: int = 24) -> pl.DataFrame:
     tmp = df.sort('timestamp')
-    tmp = \
-        tmp.group_by_dynamic(index_column='timestamp', every=freq).agg(pl.col('log_returns').mean()
-                                                                       .alias('market_returns'))
+    tmp = tmp.group_by_dynamic(index_column='timestamp', every=freq).agg(
+        pl.col('log_returns').mean().alias('market_returns'))
     tmp = tmp.with_columns(pl.col('market_returns').cum_sum().exp().alias('wealth_index'))
     tmp = tmp.with_columns(pl.col('wealth_index').cum_max().shift(1).alias('historical_peak'))
     tmp = tmp.with_columns((pl.col('wealth_index') / pl.col('historical_peak') - 1.0).alias('drawdown'))
-    tmp = tmp.with_columns((pl.col('drawdown') <= -threshold).cast(pl.Int8).alias('drawdown_dummy'))
+    tmp = tmp.with_columns(
+        pl.col('drawdown').rolling_quantile(quantile=threshold, window_size=quantile_window,
+                                            min_periods=quantile_window // 4, interpolation='linear')
+        .alias('drawdown_cutoff'))
+    tmp = tmp.with_columns((pl.col('drawdown') <= pl.col('drawdown_cutoff')).cast(pl.Int8).alias('drawdown_dummy'))
     return tmp
+
 
 
 class DataReader:
@@ -272,9 +171,9 @@ class DataReader:
         )
         self._resampled_vols_spots = self._resampled_vols_spots.sort(['underlying_name', 'timestamp'])
         ####################################### Aggregated Perps Features ##############################################
-        perp_paths = \
-            [Path(f'{self._target_path}/*/*/perpetuals/{date.strftime(DATE_FORMAT)}') for date in self._date_range]
-        perp_paths = [perp_path for perp_path in perp_paths if perp_path.exists()]
+        perp_paths = [path
+                      for date in self._date_range
+                      for path in Path(self._target_path).glob(f'*/*/perpetuals/{date.strftime(DATE_FORMAT)}')]
         if len(perp_paths) == 0:
             self._perp_data = None
         else:
@@ -336,10 +235,13 @@ class DataReader:
                     pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
                         pl.lit(underlying_name).alias('underlying_name')).lazy()
             self._svix = pl.concat(self._svix.values())
+            self._svix = _standardise_timestamp(self._svix)
             self._svix = self._svix.sort('timestamp').group_by('timestamp').agg(pl.col(pl.Float64).mean())
         ############################################## Whole Network ###################################################
-        self._master_table = self._resampled_vols_spots.join(self._svix, on='timestamp')
-        self._master_table = self._master_table.join(pl.from_dataframe(self.drawdown).lazy(), on='timestamp')
+        self._master_table = _standardise_timestamp(self._master_table)
+        self._master_table = self._resampled_vols_spots.join(pl.from_dataframe(self.drawdown).lazy(), on='timestamp')
+        if self._svix is not None:
+            self._master_table = self._master_table.join(self._svix, on='timestamp')
         if self._perp_data is not None:
             self._master_table = \
                 self._master_table.join(self._perp_data, on=['underlying_name', 'timestamp'], how='left')
@@ -365,10 +267,10 @@ class DataReader:
         self.network_table = self._master_table.select(
             common_cols + [feature for feature in self._master_table.collect_schema().names()
                            if uncertainty_type in feature in feature and feature not in common_cols])
-        # self.network_table = self._master_table.select(
-        #     common_cols + [feature for feature in self._master_table.collect_schema().names()
-        #                    if (uncertainty_type in feature
-        #                        or (uncertainty_type == 'rv' and re.fullmatch(r'svix_[0-9]+d', feature)))])
+
+    @property
+    def date_range(self):
+        return self._date_range
 
 
 if __name__ == '__main__':
