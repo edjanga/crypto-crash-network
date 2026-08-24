@@ -27,6 +27,9 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
     date_range = pd.date_range(start=start_date, end=end_date, inclusive='left')
     tmp = pl.scan_parquet(source=[f'{tmp_path}/{date.strftime(DATE_FORMAT)}' for date in date_range])
     columns_mapping = {'rv': 'RV', 'vov': 'VoV'}
+    paths = \
+        [path for date in date_range for path in Path(target_path).glob(f'*/*/{eda_type}/{date.strftime(DATE_FORMAT)}')]
+    tmp = pl.scan_parquet(source=paths)
     if eda_type == 'spot':
         tmp = tmp.select(['timestamp', 'symbol', 'mid_price[0]']).rename({'symbol': 'underlying_name',
                                                                           'mid_price[0]': 'underlying_price'})
@@ -56,16 +59,15 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
                                 (((2.0 / 3.0) * pl.col('vov')).sqrt() * annualised_scaling_factor).alias('vov')])
     elif eda_type == 'options':
         svix = None
-        option_chain_paths = \
-            [path
-             for date in date_range
-             for path in Path(target_path).glob(f'*/*/options/{date.strftime(DATE_FORMAT)}')]
-        if len(option_chain_paths) > 0:
+        # option_chain_paths = \
+        #     [path
+        #      for date in date_range
+        #      for path in Path(target_path).glob(f'*/*/options/{date.strftime(DATE_FORMAT)}')]
+        if len(paths) > 0:
             svix = dict()
             for underlying_name in SYMBOLS[:1]:
                 symbol_option_chain_paths = \
-                    [option_chain_path for option_chain_path in option_chain_paths if underlying_name
-                     in option_chain_path.parts]
+                    [option_chain_path for option_chain_path in paths if underlying_name in option_chain_path.parts]
                 symbol_svix = []
                 for chain in symbol_option_chain_paths:
                     symbol_svix.append(compute_svix(filepath=chain, freq=args.freq))
@@ -89,6 +91,7 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
             svix = svix.with_columns(pl.lit('Options').alias('eda_type'))
             svix = svix.collect().to_pandas()
     elif eda_type == 'perpetuals':
+        tmp = pl.scan_parquet(source=paths)
         tmp = tmp.with_columns(pl.col('underlying_name').str.replace('USDT', '/USDT').alias('underlying_name'))
         columns_mapping.update({'perp_basis': 'Basis'})
         tmp = tmp.with_columns((pl.col('underlying_price').sub(pl.col('price'))).alias('perp_basis'))
@@ -485,9 +488,9 @@ if __name__ == '__main__':
                                      freq=args.freq, drawdown_threshold=args.drawdown_threshold)
         figure_title = {'rv': 'Realised Volatility', 'vov': 'Volatility-of-Volatility'}
         for col, uncertainty_type in enumerate(['rv', 'vov']):
-            fig = make_subplots(rows=3, cols=4, specs=[[{'colspan': 2}, None, {'colspan': 2}, None],
-                                                       [{'colspan': 2}, None, {'colspan': 2}, None],
-                                                       [{'colspan': 4, 'secondary_y': True}, None, None, None]],
+            fig = make_subplots(rows=2, cols=4, specs=[[{'colspan': 2}, None, {'colspan': 2}, None],
+                                                       [{'colspan': 2}, None, {'colspan': 2}, None]],
+                                                       #[{'colspan': 4, 'secondary_y': True}, None, None, None]],
                                 vertical_spacing=0.15, horizontal_spacing=0.04)
             data_reader_obj.uncertainty_type = uncertainty_type
             network_table = \
@@ -499,51 +502,51 @@ if __name__ == '__main__':
                 network_table.loc[:, network_table.columns.get_level_values(1).isin(svix_cols[uncertainty_type])]
             market_features = market_features.T.groupby(level=1).last().T
             market_features.columns = pd.MultiIndex.from_product([[''], svix_cols[uncertainty_type]])
-            network_table = network_table.drop(level=1, columns= svix_cols[uncertainty_type])
+            network_table = network_table.drop(level=1, columns=svix_cols[uncertainty_type])
             network_table = pd.concat([market_features, network_table], axis=1)
             network_table = network_table.ffill().bfill()
             ############################################################################################################
             # Spectral Radius Visualisation
             ############################################################################################################
-            network_tensor = \
-                torch.from_numpy(
-                    network_table.values.reshape((network_table.shape[0] // data_reader_obj.intraday_periods,
-                                                  data_reader_obj.intraday_periods, network_table.shape[1])))
-            network_tensor_centered = network_tensor - network_tensor.mean(dim=1, keepdim=True)
-            std = torch.clamp(network_tensor.std(dim=1, keepdim=True, unbiased=True), min=1e-8)
-            network_tensor_standardized = network_tensor_centered / std
-            covariance = (network_tensor_centered.transpose(1, 2) @ network_tensor_centered / (
-                        network_tensor_centered.shape[1] - 1))
-            covariance_spectral_radius = torch.linalg.eigvalsh(covariance)[:, -1]
-            covariance_spectral_radius = pd.Series(data=covariance_spectral_radius.detach().cpu().numpy(),
-                                                   index=network_table.index.normalize().unique()).resample('7D').last()
-            correlation = (network_tensor_standardized.transpose(1, 2) @ network_tensor_standardized / (
-                        network_tensor_standardized.shape[1] - 1))
-            correlation_spectral_radius = torch.linalg.eigvalsh(correlation)[:, -1]
-            correlation_spectral_radius = \
-                pd.Series(data=correlation_spectral_radius.detach().cpu().numpy(),
-                          index=network_table.index.normalize().unique()).resample('7D').last()
-            fig.add_trace(go.Scatter(x=covariance_spectral_radius.index.to_pydatetime(),
-                                     y=covariance_spectral_radius.values, name='Covariance<br>Spectral<br>Radius',
-                                     mode='lines',
-                                     line=dict(width=5), legend='legend2', showlegend=True), row=3, col=1,
-                          secondary_y=False)
-            fig.add_trace(go.Scatter(x=correlation_spectral_radius.index.to_pydatetime(),
-                                     y=correlation_spectral_radius.values, name='Correlation<br>Spectral<br>Radius',
-                                     mode='lines', line=dict(width=5), legend='legend3', showlegend=True), row=3, col=1,
-                          secondary_y=True)
-            fig.update_yaxes(title_text='Covariance Spectral Radius', row=3, col=1, secondary_y=False,
-                             title_font=dict(size=LABEL_AXIS_FONT_SIZE))
-            fig.update_yaxes(title_text='Correlation Spectral Radius', row=3, col=1, secondary_y=True,
-                             title_font=dict(size=LABEL_AXIS_FONT_SIZE))
-            fig.update_xaxes(tickangle=45, showline=True, linewidth=1.5, linecolor='black', mirror=False,
-                             showgrid=False, tickfont=dict(size=2 * LABEL_AXIS_FONT_SIZE), zeroline=False, row=3, col=1)
-            fig.update_yaxes(showline=True, linewidth=1.5, linecolor='black', mirror=False, showgrid=False,
-                             showticklabels=True, row=3, col=1)
-            fig.update_layout(legend2=dict(x=1.01, y=0.14, xanchor='left', yanchor='bottom', orientation='v',
-                                           font=dict(size=LABEL_AXIS_FONT_SIZE)),
-                              legend3=dict(x=1.01, y=0.08, xanchor='left', yanchor='bottom', orientation='v',
-                                           font=dict(size=LABEL_AXIS_FONT_SIZE)))
+            # network_tensor = \
+            #     torch.from_numpy(
+            #         network_table.values.reshape((network_table.shape[0] // data_reader_obj.intraday_periods,
+            #                                       data_reader_obj.intraday_periods, network_table.shape[1])))
+            # network_tensor_centered = network_tensor - network_tensor.mean(dim=1, keepdim=True)
+            # std = torch.clamp(network_tensor.std(dim=1, keepdim=True, unbiased=True), min=1e-8)
+            # network_tensor_standardized = network_tensor_centered / std
+            # covariance = (network_tensor_centered.transpose(1, 2) @ network_tensor_centered / (
+            #             network_tensor_centered.shape[1] - 1))
+            # covariance_spectral_radius = torch.linalg.eigvalsh(covariance)[:, -1]
+            # covariance_spectral_radius = pd.Series(data=covariance_spectral_radius.detach().cpu().numpy(),
+            #                                        index=network_table.index.normalize().unique()).resample('7D').last()
+            # correlation = (network_tensor_standardized.transpose(1, 2) @ network_tensor_standardized / (
+            #             network_tensor_standardized.shape[1] - 1))
+            # correlation_spectral_radius = torch.linalg.eigvalsh(correlation)[:, -1]
+            # correlation_spectral_radius = \
+            #     pd.Series(data=correlation_spectral_radius.detach().cpu().numpy(),
+            #               index=network_table.index.normalize().unique()).resample('7D').last()
+            # fig.add_trace(go.Scatter(x=covariance_spectral_radius.index.to_pydatetime(),
+            #                          y=covariance_spectral_radius.values, name='Covariance<br>Spectral<br>Radius',
+            #                          mode='lines',
+            #                          line=dict(width=5), legend='legend2', showlegend=True), row=3, col=1,
+            #               secondary_y=False)
+            # fig.add_trace(go.Scatter(x=correlation_spectral_radius.index.to_pydatetime(),
+            #                          y=correlation_spectral_radius.values, name='Correlation<br>Spectral<br>Radius',
+            #                          mode='lines', line=dict(width=5), legend='legend3', showlegend=True), row=3, col=1,
+            #               secondary_y=True)
+            # fig.update_yaxes(title_text='Covariance Spectral Radius', row=3, col=1, secondary_y=False,
+            #                  title_font=dict(size=LABEL_AXIS_FONT_SIZE))
+            # fig.update_yaxes(title_text='Correlation Spectral Radius', row=3, col=1, secondary_y=True,
+            #                  title_font=dict(size=LABEL_AXIS_FONT_SIZE))
+            # fig.update_xaxes(tickangle=45, showline=True, linewidth=1.5, linecolor='black', mirror=False,
+            #                  showgrid=False, tickfont=dict(size=2 * LABEL_AXIS_FONT_SIZE), zeroline=False, row=3, col=1)
+            # fig.update_yaxes(showline=True, linewidth=1.5, linecolor='black', mirror=False, showgrid=False,
+            #                  showticklabels=True, row=3, col=1)
+            # fig.update_layout(legend2=dict(x=1.01, y=0.14, xanchor='left', yanchor='bottom', orientation='v',
+            #                                font=dict(size=LABEL_AXIS_FONT_SIZE)),
+            #                   legend3=dict(x=1.01, y=0.08, xanchor='left', yanchor='bottom', orientation='v',
+            #                                font=dict(size=LABEL_AXIS_FONT_SIZE)))
             weekly_drawdown = data_reader_obj.drawdown.resample('7D').last()
             weekly_drawdown.index = weekly_drawdown.index.to_pydatetime()
             weekly_drawdown = weekly_drawdown['drawdown_dummy']
@@ -609,13 +612,6 @@ if __name__ == '__main__':
                     x=0.5, xanchor='center', y=0.98, yanchor='top', font=dict(size=TITLE_FONT_SIZE)),
                     width=2 * WIDTH, height=3 * HEIGHT, margin=dict(t=220, b=80, l=90, r=120),
                     paper_bgcolor='white', plot_bgcolor='white', font=dict(size=LABEL_AXIS_FONT_SIZE))
-            # subplot_2_1 = fig.get_subplot(row=2, col=1)
-            # x_domain = subplot_2_1.xaxis.domain
-            # y_domain = subplot_2_1.yaxis.domain
-            # legend_x_center = (x_domain[0] + x_domain[1]) / 2
-            # legend_y_below = y_domain[0] - 0.04
-            # fig.update_layout(legend=dict(orientation='h', x=legend_x_center, y=legend_y_below,
-            #                               xanchor='center', yanchor='top', title=dict(text='')))
             subplot_2_1 = fig.get_subplot(row=2, col=1)
             x_domain = subplot_2_1.xaxis.domain
             y_domain = subplot_2_1.yaxis.domain
