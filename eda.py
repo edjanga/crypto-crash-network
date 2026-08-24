@@ -11,8 +11,7 @@ from config import SYMBOLS, LABEL_AXIS_FONT_SIZE, WIDTH, HEIGHT, TITLE_FONT_SIZE
 from data_centre.DataProcessing import DataReader, add_drawdown_dummy
 import argparse
 import numpy as np
-import functools
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from typing import Union, Tuple
 from NetworkAnalysisTools.Models import transfer_entropy_matrix
 from data_centre.DataProcessing import compute_svix
@@ -24,10 +23,12 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
                          drawdown_threshold: float) -> \
         Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame, str]]:
     annualised_scaling_factor = pd.to_timedelta('360D') // pd.to_timedelta('5min')
+    tmp_path = f'{target_path}/*/{start_date[:4]}/{eda_type}'
     date_range = pd.date_range(start=start_date, end=end_date, inclusive='left')
+    tmp = pl.scan_parquet(source=[f'{tmp_path}/{date.strftime(DATE_FORMAT)}' for date in date_range])
     columns_mapping = {'rv': 'RV', 'vov': 'VoV'}
-    date_strs = {date.strftime(DATE_FORMAT) for date in date_range}
-    paths = [p for p in Path(target_path).glob(f'*/*/{eda_type}/*') if p.name in date_strs]
+    paths = \
+        [path for date in date_range for path in Path(target_path).glob(f'*/*/{eda_type}/{date.strftime(DATE_FORMAT)}')]
     tmp = pl.scan_parquet(source=paths)
     if eda_type == 'spot':
         tmp = tmp.select(['timestamp', 'symbol', 'mid_price[0]']).rename({'symbol': 'underlying_name',
@@ -67,9 +68,9 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
             for underlying_name in SYMBOLS[:1]:
                 symbol_option_chain_paths = \
                     [option_chain_path for option_chain_path in paths if underlying_name in option_chain_path.parts]
-                with ProcessPoolExecutor(max_workers=min(8, len(symbol_option_chain_paths) or 1)) as svix_executor:
-                    symbol_svix = list(svix_executor.map(
-                        functools.partial(compute_svix, freq=args.freq), symbol_option_chain_paths))
+                symbol_svix = []
+                for chain in symbol_option_chain_paths:
+                    symbol_svix.append(compute_svix(filepath=chain, freq=args.freq))
                 svix[underlying_name] = \
                     pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
                         pl.lit(underlying_name).alias('underlying_name')).lazy()
