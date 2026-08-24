@@ -238,8 +238,8 @@ class DataReader:
             self._svix = _standardise_timestamp(self._svix)
             self._svix = self._svix.sort('timestamp').group_by('timestamp').agg(pl.col(pl.Float64).mean())
         ############################################## Whole Network ###################################################
-        self._master_table = _standardise_timestamp(self._master_table)
         self._master_table = self._resampled_vols_spots.join(pl.from_dataframe(self.drawdown).lazy(), on='timestamp')
+        self._master_table = _standardise_timestamp(self._master_table)
         if self._svix is not None:
             self._master_table = self._master_table.join(self._svix, on='timestamp')
         if self._perp_data is not None:
