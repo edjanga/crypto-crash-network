@@ -68,7 +68,7 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
                      in option_chain_path.parts]
                 symbol_svix = []
                 for chain in symbol_option_chain_paths:
-                    symbol_svix.append(compute_svix(filepath=chain), freq=args.freq)
+                    symbol_svix.append(compute_svix(filepath=chain, freq=args.freq))
                 svix[underlying_name] = \
                     pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
                         pl.lit(underlying_name).alias('underlying_name')).lazy()

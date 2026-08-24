@@ -230,7 +230,7 @@ class DataReader:
                      in option_chain_path.parts]
                 symbol_svix = []
                 for chain in symbol_option_chain_paths:
-                    symbol_svix.append(compute_svix(filepath=chain))
+                    symbol_svix.append(compute_svix(filepath=chain, freq=self._freq))
                 self._svix[underlying_name] = \
                     pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
                         pl.lit(underlying_name).alias('underlying_name')).lazy()
