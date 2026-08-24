@@ -68,7 +68,7 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
                      in option_chain_path.parts]
                 symbol_svix = []
                 for chain in symbol_option_chain_paths:
-                    symbol_svix.append(compute_svix(filepath=chain))
+                    symbol_svix.append(compute_svix(filepath=chain), freq=args.freq)
                 svix[underlying_name] = \
                     pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
                         pl.lit(underlying_name).alias('underlying_name')).lazy()
@@ -333,7 +333,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(latex_table, encoding='utf-8')
-    export_latex_table_to_txt(master_eda_table, './summary.txt')
+    export_latex_table_to_txt(master_eda_table, 'tables/summary.txt')
 
 
 def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = 3, show_legend: bool = True):
@@ -403,13 +403,25 @@ def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = 3, show
                                       xref='x', yref='y', axref='x', ayref='y',
                                       showarrow=True, arrowhead=2, arrowsize=1.0,
                                       arrowwidth=1 + 2 * te / max_te, arrowcolor='rgba(0,0,0,0.6)'))
+    # node_trace_list = []
+    # for sym in symbols_in_order:
+    #     sym_labels = [n for n in labels if symbol_of(n) == sym]
+    #     node_trace_list.append(go.Scatter(
+    #         x=[pos[n][0] for n in sym_labels], y=[pos[n][1] for n in sym_labels],
+    #         mode='markers', hoverinfo='text', text=sym_labels, textfont=dict(size=3 * LABEL_AXIS_FONT_SIZE),
+    #         name=sym, legendgroup=sym, showlegend=show_legend,
+    #         marker=dict(size=LABEL_AXIS_FONT_SIZE, line=dict(width=1, color='black'), color=color_by_symbol[sym]),
+    #     ))
     node_trace_list = []
-    for sym in symbols_in_order:
+    n_symbols = len(symbols_in_order)
+    split_idx = (n_symbols + 1) // 2  # first half -> top row, second half -> bottom row
+    for i, sym in enumerate(symbols_in_order):
         sym_labels = [n for n in labels if symbol_of(n) == sym]
         node_trace_list.append(go.Scatter(
             x=[pos[n][0] for n in sym_labels], y=[pos[n][1] for n in sym_labels],
             mode='markers', hoverinfo='text', text=sym_labels, textfont=dict(size=3 * LABEL_AXIS_FONT_SIZE),
             name=sym, legendgroup=sym, showlegend=show_legend,
+            legend='legend4' if i < split_idx else 'legend5',
             marker=dict(size=LABEL_AXIS_FONT_SIZE, line=dict(width=1, color='black'), color=color_by_symbol[sym]),
         ))
     label_x, label_y, label_text = [], [], []
@@ -547,7 +559,6 @@ if __name__ == '__main__':
             for row, date in enumerate([args.crash_date, args.non_crash_date]):
                 tmp_network_table = network_table.loc[network_table.index.normalize() == date, :]
                 transfer_entropy_table = transfer_entropy_matrix(tmp_network_table, lag=args.te_lags)
-                pdb.set_trace()
                 labels = transfer_entropy_table.index.tolist()
                 labels = ['/USDT<br>'.join(label.split("USDT_")) for label in labels]
                 labels = \
@@ -598,13 +609,23 @@ if __name__ == '__main__':
                     x=0.5, xanchor='center', y=0.98, yanchor='top', font=dict(size=TITLE_FONT_SIZE)),
                     width=2 * WIDTH, height=3 * HEIGHT, margin=dict(t=220, b=80, l=90, r=120),
                     paper_bgcolor='white', plot_bgcolor='white', font=dict(size=LABEL_AXIS_FONT_SIZE))
+            # subplot_2_1 = fig.get_subplot(row=2, col=1)
+            # x_domain = subplot_2_1.xaxis.domain
+            # y_domain = subplot_2_1.yaxis.domain
+            # legend_x_center = (x_domain[0] + x_domain[1]) / 2
+            # legend_y_below = y_domain[0] - 0.04
+            # fig.update_layout(legend=dict(orientation='h', x=legend_x_center, y=legend_y_below,
+            #                               xanchor='center', yanchor='top', title=dict(text='')))
             subplot_2_1 = fig.get_subplot(row=2, col=1)
             x_domain = subplot_2_1.xaxis.domain
             y_domain = subplot_2_1.yaxis.domain
             legend_x_center = (x_domain[0] + x_domain[1]) / 2
-            legend_y_below = y_domain[0] - 0.04
-            fig.update_layout(legend=dict(orientation='h', x=legend_x_center, y=legend_y_below,
-                                          xanchor='center', yanchor='top', title=dict(text='')))
+            legend_y_row1 = y_domain[0] - 0.04
+            legend_y_row2 = legend_y_row1 - 0.05
+            fig.update_layout(legend4=dict(orientation='h', x=legend_x_center, y=legend_y_row1,
+                                           xanchor='center', yanchor='top', title=dict(text='')),
+                              legend5=dict(orientation='h', x=legend_x_center, y=legend_y_row2,
+                                           xanchor='center', yanchor='top', title=dict(text='')))
             fig.write_image(f'./figures/{uncertainty_type}_eda.pdf', format='pdf')
     else:
         raise TypeError('EDA type is not recognised. Run this script with a known type.')
