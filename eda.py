@@ -11,7 +11,8 @@ from config import SYMBOLS, LABEL_AXIS_FONT_SIZE, WIDTH, HEIGHT, TITLE_FONT_SIZE
 from data_centre.DataProcessing import DataReader, add_drawdown_dummy
 import argparse
 import numpy as np
-from concurrent.futures import ThreadPoolExecutor
+import functools
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 from typing import Union, Tuple
 from NetworkAnalysisTools.Models import transfer_entropy_matrix
 from data_centre.DataProcessing import compute_svix
@@ -23,12 +24,10 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
                          drawdown_threshold: float) -> \
         Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame, str]]:
     annualised_scaling_factor = pd.to_timedelta('360D') // pd.to_timedelta('5min')
-    tmp_path = f'{target_path}/*/{start_date[:4]}/{eda_type}'
     date_range = pd.date_range(start=start_date, end=end_date, inclusive='left')
-    tmp = pl.scan_parquet(source=[f'{tmp_path}/{date.strftime(DATE_FORMAT)}' for date in date_range])
     columns_mapping = {'rv': 'RV', 'vov': 'VoV'}
-    paths = \
-        [path for date in date_range for path in Path(target_path).glob(f'*/*/{eda_type}/{date.strftime(DATE_FORMAT)}')]
+    date_strs = {date.strftime(DATE_FORMAT) for date in date_range}
+    paths = [p for p in Path(target_path).glob(f'*/*/{eda_type}/*') if p.name in date_strs]
     tmp = pl.scan_parquet(source=paths)
     if eda_type == 'spot':
         tmp = tmp.select(['timestamp', 'symbol', 'mid_price[0]']).rename({'symbol': 'underlying_name',
@@ -68,9 +67,9 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
             for underlying_name in SYMBOLS[:1]:
                 symbol_option_chain_paths = \
                     [option_chain_path for option_chain_path in paths if underlying_name in option_chain_path.parts]
-                symbol_svix = []
-                for chain in symbol_option_chain_paths:
-                    symbol_svix.append(compute_svix(filepath=chain, freq=args.freq))
+                with ProcessPoolExecutor(max_workers=min(8, len(symbol_option_chain_paths) or 1)) as svix_executor:
+                    symbol_svix = list(svix_executor.map(
+                        functools.partial(compute_svix, freq=args.freq), symbol_option_chain_paths))
                 svix[underlying_name] = \
                     pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
                         pl.lit(underlying_name).alias('underlying_name')).lazy()
@@ -114,7 +113,7 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
         tmp = tmp.with_columns(
             [(pl.col('rv') * annualised_scaling_factor).alias('rv'),
              (((2.0 / 3.0) * pl.col('vov')).sqrt() *
-             annualised_scaling_factor).alias('vov'),
+              annualised_scaling_factor).alias('vov'),
              # (pl.col('perps_rv') * self._annualised_scaling_factor).alias('perps_rv'),
              # (((2.0 / 3.0) * pl.col('perps_vov')).sqrt() *
              # self._annualised_scaling_factor).alias('perps_vov')
@@ -150,8 +149,8 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
     elif eda_type == 'options':
         return svix, eda_type
     return tmp
-    
-        
+
+
 def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawdown_threshold: float) -> None:
     eda_types = ['spot', 'options', 'perpetuals']
     eda_tables = []
@@ -184,7 +183,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
     perps_idx = pd.MultiIndex.from_product([['Perps'], ['RV', 'VoV', 'Basis']])
     options_idx = pd.MultiIndex.from_product([['Options'],
                                               [f'Crypto SVIX<sub>0<span>&#10230;</span>{d}</sub>'
-                                               for d in ['1d', '1w', '1m']]+
+                                               for d in ['1d', '1w', '1m']] +
                                               [f'VoV Crypto SVIX<sub>0<span>&#10230;</span>{d}</sub>'
                                                for d in ['1d', '1w', '1m']]])
     drawdown_idx = pd.MultiIndex.from_product([['Aggregated'], ['Drawdowns']])
@@ -211,7 +210,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
         latex.write(r'\normalsize' + '\n')
         latex.write(r'\begin{tabular}{lllrrrr}' + '\n')
         latex.write(r'\toprule' + '\n')
-        latex.write(r'Crypto Pair & Market & Feature & Total & Min & Mean & Max \\'+ '\n')
+        latex.write(r'Crypto Pair & Market & Feature & Total & Min & Mean & Max \\' + '\n')
         latex.write(r'\midrule' + '\n')
         for market_idx, market in enumerate(markets):
             row_idx = 0
@@ -279,6 +278,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
             # Separate markets
             if market_idx < len(markets) - 1:
                 latex.write(r'\midrule' + '\n')
+
         # Aggregated Options
 
         def from_html_latex(feature: str) -> str:
@@ -288,6 +288,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
                 maturity = match.group('maturity')
                 return rf'$\text{{{prefix}}}_{{0\rightarrow {maturity}}}$'
             return feature
+
         aggregated_options_idx = master_eda_table.index.get_level_values(0) == 'Options'
         rows = master_eda_table.loc[aggregated_options_idx, 'BTC/USDT']
         features = rows.index.get_level_values(1)
@@ -336,6 +337,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(latex_table, encoding='utf-8')
+
     export_latex_table_to_txt(master_eda_table, 'tables/summary.txt')
 
 
@@ -358,8 +360,10 @@ def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = 3, show
             G_sparse.add_edge(u, v, weight=w)
     G = G_sparse
     slash_symbols = [s.replace('USDT', '/USDT') for s in SYMBOLS]
+
     def symbol_of(lbl):
         return next((s for s in slash_symbols if lbl.startswith(s)), lbl)
+
     ordered_labels = sorted(labels, key=lambda l: (symbol_of(l), l))
     pos = nx.circular_layout(ordered_labels)
 
@@ -490,7 +494,7 @@ if __name__ == '__main__':
         for col, uncertainty_type in enumerate(['rv', 'vov']):
             fig = make_subplots(rows=2, cols=4, specs=[[{'colspan': 2}, None, {'colspan': 2}, None],
                                                        [{'colspan': 2}, None, {'colspan': 2}, None]],
-                                                       #[{'colspan': 4, 'secondary_y': True}, None, None, None]],
+                                # [{'colspan': 4, 'secondary_y': True}, None, None, None]],
                                 vertical_spacing=0.15, horizontal_spacing=0.04)
             data_reader_obj.uncertainty_type = uncertainty_type
             network_table = \
@@ -566,7 +570,7 @@ if __name__ == '__main__':
                 labels = ['/USDT<br>'.join(label.split("USDT_")) for label in labels]
                 labels = \
                     list(map(lambda x: x.split('<br>')[0] + ' ' + FEATURE_NAME_MAPPING[x.split('<br>')[-1]]
-                             if 'svix' not in x else FEATURE_NAME_MAPPING[x], labels))
+                    if 'svix' not in x else FEATURE_NAME_MAPPING[x], labels))
                 transfer_entropy_table.index = labels
                 transfer_entropy_table.columns = labels
                 tmp_network_centered = tmp_network_table - tmp_network_table.mean()
@@ -576,7 +580,7 @@ if __name__ == '__main__':
                     (tmp_network_centered.transpose() @ tmp_network_centered / (tmp_network_centered.shape[1] - 1))
                 covariance_spectral_radius = np.linalg.eigvalsh(covariance)
                 correlation = (tmp_network_standardized.transpose() @ tmp_network_standardized / (
-                            tmp_network_standardized.shape[1] - 1))
+                        tmp_network_standardized.shape[1] - 1))
                 correlation_spectral_radius = np.linalg.eigvalsh(correlation)
                 precision_matrix = np.linalg.pinv(correlation, hermitian=True)
                 partial_corr = \
@@ -592,20 +596,22 @@ if __name__ == '__main__':
                                                        title_font=dict(size=1.5 * LABEL_AXIS_FONT_SIZE),
                                                        tickfont=dict(size=LABEL_AXIS_FONT_SIZE)),
                                          showscale=True if row == 0 else False),
-                              row=row+1, col=3)
+                              row=row + 1, col=3)
                 fig.update_yaxes(showline=False, linewidth=1.5, linecolor='black', mirror=False, showgrid=False,
-                                 showticklabels=False, row=row+1, col=3)
+                                 showticklabels=False, row=row + 1, col=3)
                 fig.update_xaxes(showline=False, linewidth=1.5, linecolor='black', mirror=False, showgrid=False,
-                                 showticklabels=True if row > 0 else False, row=row+1, col=3,
+                                 showticklabels=True if row > 0 else False, row=row + 1, col=3,
                                  ticklabelstandoff=6)
                 te_fig, annotations = plot_transfer_entropy_network(te_matrix=transfer_entropy_table,
-                                                                    show_legend=True if row== 0 else False,
+                                                                    show_legend=True if row == 0 else False,
                                                                     top_k_edges_per_node=2)
                 for trace in te_fig.data:
-                    fig.add_trace(trace, row=row+1, col=1)
-                fig.update_xaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, row=row+1, col=1)
-                fig.update_yaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, row=row+1, col=1)
-                #, scaleanchor='x3',scaleratio=1,
+                    fig.add_trace(trace, row=row + 1, col=1)
+                fig.update_xaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, row=row + 1,
+                                 col=1)
+                fig.update_yaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, row=row + 1,
+                                 col=1)
+                # , scaleanchor='x3',scaleratio=1,
                 add_subfig_annotations(fig, annotations, row=row + 1, col=1)
                 fig.update_layout(title=dict(text=(
                     f'Network Structure and Spectral-Radius Visualisation of {figure_title[uncertainty_type]}'),
@@ -625,6 +631,3 @@ if __name__ == '__main__':
             fig.write_image(f'./figures/{uncertainty_type}_eda.pdf', format='pdf')
     else:
         raise TypeError('EDA type is not recognised. Run this script with a known type.')
-
-
-
