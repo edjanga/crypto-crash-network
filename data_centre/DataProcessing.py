@@ -113,26 +113,111 @@ def compute_svix(filepath: str, freq: str = '60min', maturities: List[float] = [
     return pd.concat([svix_df, volvol], axis=1)
 
 
-def add_drawdown_dummy(df: pl.DataFrame, freq: str, threshold: float = 0.20,
-                       quantile_window: int = 24) -> pl.DataFrame:
-    tmp = df.sort('timestamp')
-    tmp = tmp.group_by_dynamic(index_column='timestamp', every=freq).agg(
-        pl.col('log_returns').mean().alias('market_returns'))
-    tmp = tmp.with_columns(pl.col('market_returns').cum_sum().exp().alias('wealth_index'))
-    tmp = tmp.with_columns(pl.col('wealth_index').cum_max().shift(1).alias('historical_peak'))
-    tmp = tmp.with_columns((pl.col('wealth_index') / pl.col('historical_peak') - 1.0).alias('drawdown'))
-    tmp = tmp.with_columns(
-        pl.col('drawdown').rolling_quantile(quantile=threshold, window_size=quantile_window,
-                                            min_periods=quantile_window // 4, interpolation='linear')
-        .alias('drawdown_cutoff'))
-    tmp = tmp.with_columns((pl.col('drawdown') <= pl.col('drawdown_cutoff')).cast(pl.Int8).alias('drawdown_dummy'))
-    return tmp
+def _crash_state(scaled_drawdown: np.ndarray, kappa: float, hold: int) -> np.ndarray:
+    """1 where the scaled drawdown breached -kappa at any of the last `hold` bars, NaN where undefined."""
+    breach = pd.Series(np.where(np.isfinite(scaled_drawdown), scaled_drawdown <= -kappa, np.nan))
+    state = breach.rolling(window=max(1, hold), min_periods=1).max()
+    return np.where(np.isfinite(scaled_drawdown), state, np.nan)
 
+
+def add_drawdown_dummy(df: pl.DataFrame | pl.LazyFrame, freq: str, crash_share: float = 0.05,
+                       drawdown_window: int = 24, vol_window: int = 168, calibration_frac: float = 0.5,
+                       hold: int | None = None) -> pl.DataFrame:
+    """
+    Crash STATE of an equal-weighted market index: a volatility-scaled trailing drawdown.
+
+    Everything stamped at bar s describes the market AT TIME s and uses only returns before s --
+    the same convention as the network features (a snapshot at s uses data strictly before s).
+    So the flag at s is observable at s, and "the flag one bar after the last input" is a
+    genuine one-step-ahead label.
+
+        P_s    index level at time s (cumulated equal-weighted log returns of bars before s)
+        DD_s   = P_s / max(P_{s-W}, ..., P_s) - 1                    trailing drawdown, W = drawdown_window
+        sigma_s  std of bar returns over the `vol_window` bars that end where the drawdown
+                 window starts (so the drop itself does not inflate its own yardstick)
+        z_s    = DD_s / (sigma_s * sqrt(W))                          scaled drawdown
+        breach_s = z_s <= -kappa
+        drawdown_dummy_s = 1 if a breach occurred at any of the last `hold` bars (default W // 4),
+                 so a drawdown hovering around the threshold stays one episode instead of
+                 producing a string of spurious onsets. This is causal: it never looks ahead.
+                 A longer hold merges more but leaves fewer, longer episodes.
+
+    kappa is set ONCE, on the first `calibration_frac` of the bars (the training period), so
+    that `crash_share` of those bars are in the crash state, and is then applied unchanged to
+    the rest of the sample: validation / test labels do not depend on their own data.
+
+    The first vol_window + W bars have no volatility estimate; their flag is null.
+
+    Replaces the previous forward-looking flag ("a >= threshold fall occurs within the next day"),
+    which was not observable at s and made the label horizon one day instead of one bar.
+    cf. the CMAX crisis indicator of Patel and Sarkar (1998) and drawdown-based crash
+    definitions (Johansen and Sornette, 2001).
+
+    Returns one row per bar: timestamp, market_returns, price, drawdown, volatility,
+    scaled_drawdown, drawdown_cutoff (the drawdown level that triggers a breach at that bar),
+    drawdown_dummy.
+    """
+    if not 0.0 < crash_share < 1.0:
+        raise ValueError(f"crash_share must be in (0, 1) (got {crash_share})")
+    if not 0.0 < calibration_frac <= 1.0:
+        raise ValueError(f"calibration_frac must be in (0, 1] (got {calibration_frac})")
+    hold = max(1, drawdown_window // 4) if hold is None else int(hold)
+    tmp = df.lazy().sort('timestamp')
+    # Equal-weighted index: average the log returns across symbols at each timestamp, then sum over the bar.
+    tmp = tmp.group_by('timestamp').agg(pl.col('log_returns').mean().alias('log_returns')).sort('timestamp')
+    tmp = tmp.group_by_dynamic(
+        index_column='timestamp', every=freq).agg(pl.col('log_returns').sum().alias('market_returns'))
+    # market_returns at s is the return of bar [s, s + freq). Shift by one so that price at s is the
+    # level at the OPEN of bar s, i.e. it contains no information from s onwards.
+    tmp = tmp.with_columns(pl.col('market_returns').cum_sum().shift(1).fill_null(0.0).exp().alias('price'))
+    tmp = tmp.with_columns(
+        [(pl.col('price') / pl.col('price').rolling_max(window_size=drawdown_window + 1) - 1.0).alias('drawdown'),
+         pl.col('market_returns').rolling_std(window_size=vol_window).shift(drawdown_window + 1)
+         .alias('volatility')])
+    tmp = tmp.with_columns(
+        (pl.col('drawdown') / (pl.col('volatility') * float(np.sqrt(drawdown_window)))).alias('scaled_drawdown'))
+    tmp = tmp.collect()
+
+    z = tmp['scaled_drawdown'].to_numpy().astype(float)
+    z = np.where(np.isfinite(z), z, np.nan)
+    n_calibration = int(len(z) * calibration_frac)
+    z_cal = z[:n_calibration]
+    if np.isfinite(z_cal).sum() < 10 * hold:
+        raise ValueError(f"Only {int(np.isfinite(z_cal).sum())} usable bars in the calibration period "
+                         f"({n_calibration} bars, of which the first {vol_window + drawdown_window} have no "
+                         f"volatility estimate) -- too few to set the crash threshold. Use a longer sample.")
+    # Largest kappa (strictest threshold) for which at least `crash_share` of calibration bars are in the
+    # crash state. The share is monotone in kappa, so bisect.
+    lo, hi = 0.0, float(-np.nanmin(z_cal)) + 1e-9
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if np.nanmean(_crash_state(z_cal, mid, hold)) >= crash_share:
+            lo = mid
+        else:
+            hi = mid
+    kappa = lo
+    state = _crash_state(z, kappa, hold)
+    tmp = tmp.with_columns(
+        [(-kappa * pl.col('volatility') * float(np.sqrt(drawdown_window))).alias('drawdown_cutoff'),
+         pl.Series('drawdown_dummy', state).fill_nan(None).cast(pl.Int8)])
+    onsets = int(np.sum((state[1:] == 1) & (state[:-1] == 0)))
+    print(f"[add_drawdown_dummy] kappa={kappa:.3f} set on the first {n_calibration} bars "
+          f"(crash share there {np.nanmean(_crash_state(z_cal, kappa, hold)):.2%}); whole sample: crash share "
+          f"{np.nanmean(state):.2%}, {onsets} crash episodes; window={drawdown_window} bars, "
+          f"volatility over {vol_window} bars, hold={hold} bars")
+    return tmp
 
 
 class DataReader:
 
-    def __init__(self, target_path: str, start_date: str, end_date: str, drawdown_threshold: float, freq: str = '1h'):
+    def __init__(self, target_path: str, start_date: str, end_date: str, crash_share: float = 0.05,
+                 freq: str = '1h', calibration_frac: float = 0.5):
+        """
+        crash_share: share of bars in the crash state over the calibration period (see
+        add_drawdown_dummy). Replaces the old `drawdown_threshold` (a fixed percentage fall).
+        calibration_frac: first share of the sample on which the crash threshold is set; pass the
+        training share so the labels of the validation and test blocks do not depend on their own data.
+        """
         self._target_path = target_path
         self._date_range = pd.date_range(start=start_date, end=end_date, inclusive='left')
         self._start_date = start_date
@@ -155,8 +240,15 @@ class DataReader:
         self._spot_data = self._spot_data.group_by_dynamic(index_column='timestamp', every='1m',
                                                            group_by='underlying_name').agg(
                 pl.col('log_returns').sum().alias('log_returns'))
-        drawdown = add_drawdown_dummy(df=self._spot_data, freq=self._freq, threshold=drawdown_threshold)
-        self.drawdown = drawdown.select(['timestamp', 'drawdown', 'drawdown_dummy']).collect().to_pandas()
+        # Crash state at each bar: drawdown from the trailing one-day peak, scaled by the volatility of
+        # the preceding week, flagged when it breaches a threshold fixed on the calibration period.
+        # Backward-looking, so the flag at bar s is observable at s.
+        drawdown = add_drawdown_dummy(df=self._spot_data, freq=self._freq, crash_share=crash_share,
+                                      drawdown_window=self._n_intraday_periods,
+                                      vol_window=7 * self._n_intraday_periods,
+                                      calibration_frac=calibration_frac)
+        self.drawdown = drawdown.select(['timestamp', 'drawdown', 'drawdown_cutoff', 'scaled_drawdown',
+                                         'drawdown_dummy']).to_pandas()
         self.drawdown = self.drawdown.set_index('timestamp')
         self._resampled_vols_spots = self._spot_data.sort(['underlying_name', 'timestamp'])
         self._resampled_vols_spots = self._resampled_vols_spots.drop_nulls('log_returns')
@@ -238,8 +330,10 @@ class DataReader:
             self._svix = _standardise_timestamp(self._svix)
             self._svix = self._svix.sort('timestamp').group_by('timestamp').agg(pl.col(pl.Float64).mean())
         ############################################## Whole Network ###################################################
-        self._master_table = self._resampled_vols_spots.join(pl.from_dataframe(self.drawdown).lazy(), on='timestamp')
-        self._master_table = _standardise_timestamp(self._master_table)
+        # FIX: this used to join self.drawdown into the feature table. After set_index('timestamp')
+        # the pandas frame no longer has a 'timestamp' column (pl.from_dataframe drops the index),
+        # so the join failed -- and the crash labels never belong in the feature table anyway.
+        self._master_table = _standardise_timestamp(self._resampled_vols_spots)
         if self._svix is not None:
             self._master_table = self._master_table.join(self._svix, on='timestamp')
         if self._perp_data is not None:
@@ -275,7 +369,7 @@ class DataReader:
 
 if __name__ == '__main__':
     data_reader_obj = \
-        DataReader(target_path='.', start_date='2023-01-01', end_date='2023-01-08', drawdown_threshold=.40)
+        DataReader(target_path='.', start_date='2023-01-01', end_date='2023-03-01', crash_share=.05)
     data_reader_obj.uncertainty_type = 'rv'
     print(data_reader_obj.network_table.collect().head())
     data_reader_obj.uncertainty_type = 'vov'
