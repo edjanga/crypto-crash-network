@@ -269,7 +269,16 @@ class DataReader:
         if len(perp_paths) == 0:
             self._perp_data = None
         else:
-            self._perp_data = pl.scan_parquet(source=perp_paths)
+            # The perpetuals files do not all store the same column types (open_interest is text in some
+            # days and a float in others), which makes a single scan over all files fail. Each file is
+            # therefore scanned on its own, reduced to the columns used below, cast to one schema
+            # (unparseable values become null) and only then stacked.
+            self._perp_data = pl.concat(
+                [pl.scan_parquet(path).select(
+                    ['timestamp', 'underlying_name'] +
+                    [pl.col(name).cast(pl.Float64, strict=False)
+                     for name in ('underlying_price', 'price', 'open_interest')])
+                 for path in perp_paths], how='vertical_relaxed')
             self._perp_data = \
                 self._perp_data.with_columns((pl.col('underlying_price').sub(pl.col('price'))).alias('perp_basis'))
             self._perp_data = \
