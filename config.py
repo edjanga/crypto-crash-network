@@ -18,3 +18,4 @@ FEATURE_NAME_MAPPING = {'Open Interest': 'Perps<br>OI', 'open_interest': 'Perps<
 REQUIRED_COLUMNS = \
     ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'bid_price', 'ask_price']
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+N_EPOCHS = 300

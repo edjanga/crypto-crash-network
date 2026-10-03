@@ -1,0 +1,742 @@
+import argparse
+import functools
+import os
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from sklearn.metrics import confusion_matrix, roc_curve, roc_auc_score
+from sklearn.linear_model import LogisticRegression
+from NetworkAnalysisTools.Models import NetworkModel, evaluate, chronological_split, walk_forward_split
+from config import DEVICE, N_EPOCHS
+from NetworkAnalysisTools.StatisticalValidation import run_full_precrash_validation, print_precrash_summary, \
+    plot_all as plot_precrash, plot_full_validation_report, plot_null_diagnostics, statistic_for_block, \
+    assess_size, assess_power
+from NetworkAnalysisTools.IncrementalPredictiveValue import compute_spectral_radius_per_window, \
+    compute_network_controls_per_window, run_incremental_value_analysis, _bootstrap_auc_brier_diff, \
+    print_incremental_summary, plot_incremental_value
+from NetworkAnalysisTools.AblationLadder import run_ablation_ladder, print_ablation_summary, plot_ablation_ladder, \
+    ROW_NAMES as ABLATION_ROW_NAMES, ROW_LABELS as ABLATION_ROW_LABELS
+from data_centre.DataProcessing import DataReader
+
+
+def baseline_check(dataset, val_frac: float, test_frac: float, embargo: int = 0, split=None) -> dict:
+    """Flattens each sample's final-timestep node features (ignoring graph structure and
+    temporal sequence entirely) and fits plain logistic regression, chronologically split
+    with the SAME val_frac/test_frac boundaries AND purge gap used for the TGNN, so these
+    numbers are comparable to the model's own val/test metrics. If this can't beat AUC=0.5
+    either, the problem is upstream of the TGNN architecture -- in the features or labels."""
+    X, y = [], []
+    for i in range(len(dataset)):
+        window, target = dataset[i]
+        X.append(window[-1].node_features.flatten().numpy())
+        y.append(target.item())
+    X, y = np.array(X), np.array(y)
+    # split: the (train, val, test) sample indices the TGNN actually used (set for walk-forward folds)
+    train_idx, val_idx, test_idx = split or chronological_split(len(X), val_frac, test_frac, embargo=embargo)
+    print(f"\n[Baseline Check] n={len(X)} samples, {X.shape[1]} flattened features per sample "
+          f"(purge gap {embargo})")
+    out = {}
+    if len(np.unique(y[train_idx])) < 2:
+        print("[Baseline Check] single class in the training block -- skipping.")
+        return out
+    clf = LogisticRegression(max_iter=1000, class_weight='balanced')
+    clf.fit(X[train_idx], y[train_idx])
+    for name, idx in [('val', val_idx), ('test', test_idx)]:
+        if not idx:
+            continue
+        y_true, y_prob = y[idx], clf.predict_proba(X[idx])[:, 1]
+        auc = roc_auc_score(y_true, y_prob) if len(np.unique(y_true)) > 1 else float('nan')
+        out[name] = auc
+        print(f"[Baseline Check] {name}: n={len(idx)}, positives={int(y_true.sum())}, AUC={auc:.3f}")
+    return out
+
+
+def feature_separation_check(dataset, n_examples: int = 3) -> None:
+    """Quick eyeball check: are node features even statistically different between
+    crash and non-crash windows, before any model touches them?"""
+    print(f"\n[Feature Separation Check]")
+    pos_idx = [i for i in range(len(dataset)) if dataset.labels[i + dataset.L] == 1][:n_examples]
+    neg_idx = [i for i in range(len(dataset)) if dataset.labels[i + dataset.L] == 0][:n_examples]
+    if not pos_idx:
+        print("[Feature Separation Check] WARNING: no crash-labeled samples found in dataset.")
+        return
+    for label, idxs in [('crash', pos_idx), ('non-crash', neg_idx)]:
+        for i in idxs:
+            window, target = dataset[i]
+            feat = window[-1].node_features
+            print(f"  [{label}] sample {i}: mean={feat.mean():.4f} std={feat.std():.4f} "
+                  f"min={feat.min():.4f} max={feat.max():.4f}")
+
+
+def _plot_test_evaluation(network_model_obj, test_metrics, y_prob_test, y_true_test, figures_dir):
+    y_pred_test = (y_prob_test >= test_metrics['threshold']).astype(int)
+    cm = confusion_matrix(y_true_test, y_pred_test, labels=[0, 1])
+    cm_labels = ['No market crash (0)', 'Market crash (1)']
+    cm_fig = go.Figure(data=go.Heatmap(z=cm, x=cm_labels, y=cm_labels, colorscale='Blues', zmin=0,
+                                       text=cm, texttemplate='%{text}', textfont=dict(size=18),
+                                       hovertemplate='True: %{y}<br>Predicted: %{x}<br>Count: %{z}<extra></extra>',
+                                       showscale=True, colorbar=dict(title='Count')))
+    cm_fig.update_layout(
+        title=dict(text=f'Out-of-Sample Confusion Matrix (threshold={test_metrics["threshold"]: .2f})',
+                   x=0.5, xanchor='center'), xaxis=dict(title='Predicted label', side='bottom'),
+        yaxis=dict(title='True label', autorange='reversed'),
+        width=500, height=450, paper_bgcolor='white', plot_bgcolor='white')
+    cm_fig.write_image(os.path.join(figures_dir, 'test_confusion_matrix.pdf'), format='pdf')
+    if len(np.unique(y_true_test)) > 1:
+        fpr, tpr, _ = roc_curve(y_true_test, y_prob_test)
+        roc_fig = go.Figure()
+        roc_fig.add_trace(go.Scatter(x=fpr, y=tpr, mode='lines', name=f"ROC (AUC={test_metrics['auc']: .4f})",
+                                     line=dict(color='#636EFA', width=3)))
+        roc_fig.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode='lines', name='Chance',
+                                     line=dict(color='rgba(0,0,0,0.4)', width=1.5, dash='dash'), hoverinfo='skip'))
+        roc_fig.update_layout(
+            title=dict(text='Out-of-Sample ROC Curve', x=0.5, xanchor='center'),
+            xaxis=dict(title='False Positive Rate', range=[0, 1], showgrid=False, showline=True, linecolor='black'),
+            yaxis=dict(title='True Positive Rate', range=[0, 1], showgrid=False, showline=True, linecolor='black'),
+            width=550, height=500, paper_bgcolor='white', plot_bgcolor='white',
+            legend=dict(x=0.6, y=0.08, xanchor='left', yanchor='bottom'))
+        roc_fig.write_image(os.path.join(figures_dir, 'test_roc_curve.pdf'), format='pdf')
+
+
+def prepare_crash_labels(crash_labels: pd.Series, network_table: pd.DataFrame, verbose: bool = True) -> pd.Series:
+    """
+    Puts the crash flag on the pipeline's time grid and checks that it can define a one-step
+    label. Returns a float 0/1 Series indexed by timestamp, sorted, without duplicates, in the
+    same time zone as `network_table`.
+
+    Raises if the flag is not intraday (fewer than half of the network_table bars have a flag)
+    or if it contains anything other than 0 / 1; warns when crash episodes are scarce, since
+    every episode contributes a single onset window at the one-step horizon.
+    """
+    labels = pd.Series(crash_labels).copy()
+    if not isinstance(labels.index, pd.DatetimeIndex):
+        labels.index = pd.to_datetime(labels.index)
+    grid = network_table.index
+    if grid.tz is not None:
+        labels.index = labels.index.tz_localize(grid.tz) if labels.index.tz is None else labels.index.tz_convert(grid.tz)
+    elif labels.index.tz is not None:
+        labels.index = labels.index.tz_convert('UTC').tz_localize(None)
+    labels = labels[~labels.index.duplicated(keep='last')].sort_index().astype(float)
+    n_missing = int(labels.isna().sum())
+    labels = labels.dropna()
+    values = set(np.unique(labels.to_numpy()))
+    if not values <= {0.0, 1.0}:
+        raise ValueError(f"crash labels must be 0/1 flags; found values {sorted(values)[:6]}")
+    coverage = float(grid.isin(labels.index).mean())
+    if coverage < 0.5:
+        raise ValueError(
+            f"The crash flag is not on the network_table grid: only {coverage:.0%} of its {len(grid)} bars have a "
+            f"flag ({len(labels)} flags, spacing {labels.index.to_series().diff().median()}, bar spacing "
+            f"{grid.to_series().diff().median()}). The pipeline needs one flag per bar; check that DataReader was "
+            f"built with the same --freq as the network table.")
+    on_grid = labels.reindex(grid).dropna()
+    onsets = int(((on_grid.to_numpy()[1:] == 1) & (on_grid.to_numpy()[:-1] == 0)).sum())
+    if verbose:
+        print(f"[crash labels] {len(labels)} flags from {labels.index[0]} to {labels.index[-1]}; "
+              f"{coverage:.1%} of the {len(grid)} network bars have a flag"
+              + (f"; dropped {n_missing} missing flags" if n_missing else "")
+              + f"; crash share {on_grid.mean():.2%}; {onsets} crash episodes (onsets)")
+    if on_grid.nunique() < 2:
+        raise ValueError("The crash flag is constant over the sample -- there is nothing to test. "
+                         "Check --crash_share and the date range.")
+    if onsets < 20:
+        print(f"[crash labels] WARNING: only {onsets} crash episodes in the whole sample. Each contributes one onset "
+              f"window at t+1, split across train / validation / test, so power and the incremental-value test "
+              f"will be estimated on very few windows. Consider a longer date range or a larger --crash_share.")
+    return labels
+
+
+def write_precrash_report(results: dict, path: str) -> str:
+    """Writes the six validation checks of the PreCrash test to a Markdown file and returns its path."""
+    rep, inc, abl = results['precrash_report'], results.get('incremental_report'), results.get('ablation_report')
+    st, fc, g = rep['settings'], rep['forecast_content'], rep['forecast_content']['graph']
+    T, labels = rep['statistic']['T_mc_mean'], rep['statistic']['labels']
+    ci = lambda c: f"[{c[0]:.3f}, {c[1]:.3f}]"
+    out = ["# PreCrash test -- validation report", "",
+           "## Definition", "",
+           ("- Statistic: `T_t = H(G_t) - H_bar^N`, with `G_t` the information-flow graph observed at t (estimated "
+            "on bars strictly before t) and `H_bar^N` the mean of that entropy over normal windows. No model enters "
+            "the statistic; it is tested against the crash state one step later."
+            if st.get('statistic_source') == 'observed' else
+            "- Statistic: `T_t = H(G_hat_{t+1}) - H_bar^N`, with `G_hat_{t+1}` the one-step-ahead forecast of the "
+            "information-flow graph and `H_bar^N` the mean forecast entropy over normal windows."),
+           "- Graph entropy H is computed on " + ("every edge." if not st.get('entropy_top_k') else
+                                                 f"each node's top {st['entropy_top_k']} outgoing edges."),
+           f"- Graphs: one per {st.get('graph_freq') or 'bar'}, each estimated on the {st.get('window_bars')} bars "
+           "before it; " + (
+               f"edges are effective transfer entropy above the noise floor of {st['te_surrogates']} shuffles of the "
+               "source series (other edges are zero), and a node's entropy is normalised by log(n - 1)."
+               if st.get('te_surrogates') else "edges are raw transfer entropy (every pair has an edge)."),
+           "- H0: the state at t belongs to the normal regime (`T_t ~ F_0`). H1: `T_t` is stochastically larger.",
+           "- Decision: reject at level alpha when `T_t > F_0^{-1}(1 - alpha)`.",
+           "- Benchmark (`H_bar^N` and `F_0`): " + (
+               "fixed -- the normal windows of the validation block." if st.get('benchmark_window') is None else
+               f"rolling -- the normal windows among the {st['benchmark_window']} windows before t "
+               f"(validation block, then the test block as it unfolds; nothing from t onwards)."),
+           "- A step t is normal when no crash is flagged at the next step (`C_{t+1} = 0`).", "",
+           "## Sample", "",
+           f"- Mean `H_bar^N` = {rep['H_normal']:.4f}; benchmark pool of {int(np.nanmean(rep['benchmark']['pool_size']))} "
+           f"normal windows on average; sd of H over the {len(rep['empirical_null'])} normal validation windows "
+           f"{np.std(rep['empirical_null']):.5f}.",
+           f"- Evaluated on {len(T)} test windows: {int(np.sum(labels == 0))} normal, {int(np.sum(labels == 1))} "
+           f"pre-crash (crash at the next step).",
+           f"- Inference: {st['n_samples']} MC-dropout passes, dropout p = "
+           f"{'as trained' if st['mc_dropout_p'] is None else st['mc_dropout_p']}. Size intervals are 95% "
+           f"moving-block bootstrap intervals (block length {st['block_len']} windows); power intervals resample "
+           f"whole crash episodes.", "",
+           "## 1. Size (normal test windows)", "",
+           "| alpha | mean critical value | empirical size | 95% CI | alpha inside CI |", "|---|---|---|---|---|"]
+    for a, r in rep['size'].items():
+        out.append(f"| {a:g} | {r['critical_value']:+.5f} | n/a | n/a | n/a |" if 'warning' in r else
+                   f"| {a:g} | {r['critical_value']:+.5f} | {r['size']:.3f} | {ci(r['size_ci'])} | "
+                   f"{'yes' if r['alpha_in_ci'] else 'NO'} |")
+    out += ["", "## 2. Power by horizon (crash onset k steps ahead, last observed step normal)", "",
+            "| alpha | horizon | power | 95% CI | false-positive rate | pre-crash windows | crash episodes | "
+            "normal windows |", "|---|---|---|---|---|---|---|---|"]
+    for a, by_k in rep['power']['by_alpha'].items():
+        for k, r in by_k.items():
+            out.append(f"| {a:g} | t+{k} | n/a | n/a | n/a | {r['warning']} | | |" if 'warning' in r else
+                       f"| {a:g} | t+{k} | {r['power']:.3f} | {ci(r['power_ci'])} | {r['false_positive_rate']:.3f} | "
+                       f"{r['n_pre_crash']} | {r['n_episodes']} | {r['n_normal']} |")
+    out += ["", "AUC of T (threshold-free): " + ", ".join(f"t+{k}: {v:.3f}" for k, v in rep['power']['auc'].items()), "",
+            "## 3. Forecast content", "",
+            f"- Total-variation distance to the realised next graph: model {g['tv_model']:.4f}, persistence "
+            f"{g['tv_persist']:.4f}, climatology {g['tv_clim']:.4f}.",
+            f"- Skill versus persistence (1 - TV_model / TV_persistence; positive = better than repeating the "
+            f"last observed graph, 0 = no better): {g['skill_vs_persistence']:+.3f}.",
+            f"- Correlation of forecast entropy with realised next-step entropy: model {g['entropy_corr_model']:.3f}, "
+            f"persistence {g['entropy_corr_persist']:.3f}.",
+            (f"- Correlation between T and the same statistic built on the model's forecast graph: "
+             if fc.get('comparison_source') == 'forecast' else
+             f"- Correlation between T and the same statistic built on the persistence forecast: ")
+            + f"{fc['corr_T_vs_persistence_statistic']:.3f}.", "",
+            ("| horizon | AUC of T (observed graph) | AUC of the statistic on the model forecast |"
+             if fc.get('comparison_source') == 'forecast' else
+             "| horizon | AUC of T (forecast) | AUC of T (persistence) |"), "|---|---|---|"]
+    out += [f"| t+{k} | {rep['power']['auc'][k]:.3f} | {v:.3f} |" for k, v in fc['persistence_statistic']['auc'].items()]
+    out += ["", "## 4. Incremental value over the correlation spectral radius", ""]
+    if not inc:
+        out.append("Not run.")
+    else:
+        controls = next((r['controls'] for r in inc.values() if 'controls' in r), [])
+        out += [f"Logistic models fitted on the training and validation blocks, scored on the whole test block. "
+                f"Controls: {', '.join(controls) if controls else 'none'}.", "",
+                "| horizon | AUC rho | AUC T | AUC rho + T | delta AUC (T given rho) | p | "
+                "AUC rho + drawdown | delta AUC (T given rho + drawdown) | p | "
+                "delta AUC (T given rho + all controls) | p | coefficient on T | fitted on (onsets) | "
+                "scored on (onsets) |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for k, r in inc.items():
+            if 'warning' in r:
+                out.append(f"| t+{k} | {r['warning']} | | | | | | | | | | | | |")
+                continue
+            d, d2 = r['incremental_H_given_rho'], r['incremental_H_given_rho_and_controls']
+            d1 = r.get('incremental_H_given_rho_and_state')
+            auc_state = r['auc'].get('rho_plus_state')
+            f = lambda x, key, fmt: format(x[key], fmt) if x else 'n/a'
+            coef = f"{r['coef_combined']['T']:+.3f}" if r.get('coef_combined') else 'n/a'
+            out.append(f"| t+{k} | {r['auc']['rho']:.3f} | {r['auc']['H']:.3f} | {r['auc']['combined']:.3f} | "
+                       f"{f(d, 'mean_delta_auc', '+.3f')} | {f(d, 'p_value_auc', '.3f')} | "
+                       f"{'n/a' if auc_state is None else format(auc_state, '.3f')} | "
+                       f"{f(d1, 'mean_delta_auc', '+.3f')} | {f(d1, 'p_value_auc', '.3f')} | "
+                       f"{f(d2, 'mean_delta_auc', '+.3f')} | {f(d2, 'p_value_auc', '.3f')} | {coef} | "
+                       f"{r['n_fit']} ({r['n_pos_fit']}) | {r['n_test']} ({r['n_pos_test']}) |")
+        out += ["", "p-values are one-sided paired block-bootstrap p-values for H0: T adds no out-of-sample AUC. "
+                "The coefficient on T is standardised, from the rho + T model; a negative value means T is used in "
+                "the opposite direction to H1. \"rho + drawdown\" uses the market-state controls only; \"all "
+                "controls\" adds density and total edge weight, which are computed from the same graph as T."]
+    out += ["", "## 5. Robustness to inference settings", "",
+            "Size / power at t+" + str(rep['robustness'][0]['horizon']) + " per alpha; the benchmark is re-estimated in every cell.", "",
+            "| dropout p | MC passes | " + " | ".join(f"alpha={a:g}" for a in st['alpha_levels']) + " |",
+            "|---|---|" + "---|" * len(st['alpha_levels'])]
+    for c in rep['robustness']:
+        out.append(f"| {'as trained' if c['mc_dropout_p'] is None else c['mc_dropout_p']} | {c['n_samples']} | "
+                   + " | ".join(f"{v['size']:.3f} / {v['power']:.3f}" for v in c['by_alpha'].values()) + " |")
+    out += ["", "MC convergence (sd of the mean of T across 5 repeats): "
+            + ", ".join(f"M={M}: {r['T_std_across_repeats']:.6f}" for M, r in rep['mc_convergence'].items()), ""]
+    if abl:
+        out += ["## Ablation ladder (AUC against the next-step crash label)", "", "| representation | AUC |", "|---|---|"]
+        out += [f"| {ABLATION_ROW_LABELS[row]} | {abl[row]['auc']:.3f} |" for row in ABLATION_ROW_NAMES]
+        out.append("")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, 'w') as fh:
+        fh.write("\n".join(out))
+    print(f"[write_precrash_report] saved {path}")
+    return path
+
+
+def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_period: int,
+                 start_date: str, end_date: str, L: int = 24, cpu_count: int = 2,
+                 val_frac: float = 0.2, test_frac: float = 0.3, n_epochs: int = N_EPOCHS, lr: float = 1e-4,
+                 batch_size: int = 32, top_k_edges_per_node: int = 5, label_horizon_steps: int = 1,
+                 horizons_steps=(1, 2, 3), alpha_levels=(0.01, 0.05, 0.1), mc_samples: int = 30, mc_dropout_p=None,
+                 validation_kwargs: dict = None, n_bootstrap: int = 1000, run_ablation: bool = True,
+                 make_plots: bool = True, figures_dir: str = None, network_model_obj: NetworkModel = None,
+                 glasso_cache_path: str = 'auto', entropy_top_k: int = 10, benchmark_window: int = None,
+                 crash_state: pd.DataFrame = None, split=None, window_bars: int = None, graph_freq: str = None,
+                 te_surrogates: int = 0, statistic_source: str = 'forecast', verbose: bool = True) -> dict:
+    """
+    Full analysis of the PreCrash test
+
+        T_t = H(G_hat_{t+1}) - H_bar^N,   reject "normal regime" when T_t > F_0^{-1}(1 - alpha),
+
+    on an already-built network_table (wide: columns = (underlying, feature) MultiIndex, index =
+    timestamps at `freq`) and an INTRADAY crash-label series on the same time grid (one 0/1
+    flag per bar; the label of a window is the flag one step after its last input). Returns
+    every intermediate result so it can be inspected or tested, and writes the validation
+    report to <figures_dir>/precrash_report.md.
+
+    Split roles: train block -> fit the forecast model; validation block -> select the model and start
+    the benchmark (H_bar^N, F_0); test block -> size, power and every other reported number. The
+    incremental-value models are fitted on train + validation and scored on the whole test block.
+
+    entropy_top_k: graph entropy is computed on each node's top-k outgoing edges (None / 0 = every edge).
+    benchmark_window: None = fixed benchmark (H_bar^N and F_0 estimated once on the validation block);
+    R = rolling benchmark over the R windows before each test window (absorbs drift in the entropy level).
+    crash_state: optional DataFrame indexed by timestamp whose columns are observable at that timestamp
+    (e.g. the current scaled drawdown); each column is added as a control in the incremental-value test,
+    so T has to add information beyond how close the market already is to the crash threshold.
+    glasso_cache_path: where the GLASSO fits are saved and reloaded ('auto' = <figures_dir>/glasso_fits.pkl,
+    None = no cache). On a rerun with the same data the GLASSO step is skipped.
+    window_bars / graph_freq / te_surrogates: how the graphs are built (see NetworkModel.train): number of
+    bars each graph is estimated on (None = L * intraday_period), spacing of the graphs when network_table is
+    on a finer grid (None = one graph per bar), and number of shuffles of the transfer-entropy noise floor
+    (0 = raw transfer entropy, every edge kept).
+    statistic_source: 'forecast' -> T_t = H(G_hat_{t+1}) - H_bar^N (entropy of the model's forecast graph);
+    'observed' -> T_t = H(G_t) - H_bar^N (entropy of the graph observed at t; the model's forecast is then
+    reported as the comparison in the forecast-content check).
+    split: optional callable (n_samples, embargo) -> (train_idx, val_idx, test_idx) replacing the single
+    chronological split (see run_walk_forward).
+    Pass `network_model_obj` with `_fitted_windows` already populated to skip the GLASSO step.
+    """
+    figures_dir = figures_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figures')
+    results = {}
+    if glasso_cache_path == 'auto':
+        glasso_cache_path = os.path.join(figures_dir, 'glasso_fits.pkl')
+    network_model_obj = network_model_obj or NetworkModel(start_date=start_date, end_date=end_date)
+    network_model_obj.statistic_source = statistic_source
+    network_model_obj.train(network_table=network_table, crash_labels=crash_labels,
+                            L=L, cpu_count=cpu_count, top_k_edges_per_node=top_k_edges_per_node, te_lag=1,
+                            val_frac=val_frac, test_frac=test_frac, batch_size=batch_size,
+                            n_epochs=n_epochs, lr=lr, weight_decay=1e-4,
+                            graph_forecast_weight=1.0, graph_forecast_warmup_epochs=10,
+                            label_horizon_steps=label_horizon_steps, intraday_period=intraday_period,
+                            glasso_cache_path=glasso_cache_path, entropy_top_k=entropy_top_k or None,
+                            split=split, window_bars=window_bars, graph_freq=graph_freq,
+                            te_surrogates=te_surrogates, verbose=verbose)
+    results['model'] = network_model_obj
+    ####################################################################################################################
+    ############              DIAGNOSTIC: isolate model-vs-upstream-data failure modes              #####################
+    ####################################################################################################################
+    results['baseline'] = baseline_check(network_model_obj.tgnn_dataset, val_frac=val_frac, test_frac=test_frac,
+                                         embargo=network_model_obj.tgnn_embargo,
+                                         split=(network_model_obj.tgnn_train_indices,
+                                                network_model_obj.tgnn_val_indices,
+                                                network_model_obj.tgnn_test_indices))
+    feature_separation_check(network_model_obj.tgnn_dataset)
+    ####################################################################################################################
+    ############                        MODEL PERFORMANCE EVALUATION                                ####################
+    ####################################################################################################################
+    os.makedirs(figures_dir, exist_ok=True)
+    if network_model_obj.tgnn_test_loader is None:
+        print("[Test Evaluation] No test set available (test_frac produced 0 samples) -- skipping.")
+        return results
+    test_loader = network_model_obj.tgnn_test_loader
+    test_metrics, y_prob_test, y_true_test = evaluate(model=network_model_obj.tgnn_model, loader=test_loader,
+                                                      device=DEVICE, threshold=network_model_obj.tgnn_threshold)
+    results['test_metrics'] = test_metrics
+    results['classifier_oos'] = (np.asarray(y_true_test), np.asarray(y_prob_test))
+    print(f"\n[Test Evaluation] Out-of-sample test set (n={test_metrics['n_total']}, "
+          f"positives={test_metrics['n_positive']}, threshold={test_metrics['threshold']: .4f}): ")
+    print(f"  precision={test_metrics['precision']: .4f}  recall={test_metrics['recall']: .4f}  "
+          f"f1={test_metrics['f1']: .4f}  auc={test_metrics['auc']: .4f}")
+    if make_plots:
+        _plot_test_evaluation(network_model_obj, test_metrics, y_prob_test, y_true_test, figures_dir)
+    ####################################################################################################################
+    ############     PRECRASH TEST: H_bar^N and F_0 on the validation block, checks 1-3 and 5-6 on the test block   #####
+    ####################################################################################################################
+    network_model_obj.fit_precrash_reference_graphs(n_samples=mc_samples, mc_dropout_p=mc_dropout_p)
+    vkw = dict(mc_dropout_p_grid=(None, 0.1, 0.2, 0.3, 0.4), n_samples_grid=(15, 30, 50, 100),
+               M_values=(5, 10, 20, 40, 80, 160))
+    vkw.update(validation_kwargs or {})
+    precrash_report = run_full_precrash_validation(network_model_obj, test_loader,
+                                                   normal_loader=network_model_obj.tgnn_val_loader,
+                                                   alpha_levels=alpha_levels, horizons_steps=horizons_steps,
+                                                   n_samples=mc_samples, mc_dropout_p=mc_dropout_p,
+                                                   benchmark_window=benchmark_window, verbose=verbose, **vkw)
+    precrash_report['settings'].update(network_model_obj.graph_settings)
+    results['precrash_report'] = precrash_report
+    results['graph_diagnostics'] = precrash_report['forecast_content']['graph']
+    results['precrash_out'] = precrash_out = precrash_report['statistic']
+    print_precrash_summary(precrash_report)
+    if make_plots:
+        plot_precrash(precrash_report, outdir=figures_dir)
+        plot_full_validation_report(precrash_report, outdir=figures_dir)
+        plot_null_diagnostics(precrash_report, outdir=figures_dir)
+    ####################################################################################################################
+    ############              CHECK 4: INCREMENTAL PREDICTIVE VALUE OF T OVER THE SPECTRAL RADIUS (rho)        #########
+    ####################################################################################################################
+    # Models are FITTED on the training + validation blocks and SCORED on the whole test block, with T
+    # centred the same way in every block. The test block uses the SAME T values as the checks above
+    # (MC dropout is stochastic, so recomputing would give a slightly different statistic).
+    train_loader, val_loader = network_model_obj.tgnn_train_loader, network_model_obj.tgnn_val_loader
+
+    def controls_for(loader):
+        Z = compute_network_controls_per_window(loader)
+        if crash_state is not None:
+            stamps = pd.DatetimeIndex(network_model_obj.sample_timestamps(loader, which='last_input'))
+            state = crash_state.copy()
+            if stamps.tz is not None and state.index.tz is None:
+                state.index = state.index.tz_localize(stamps.tz)
+            elif stamps.tz is not None:
+                state.index = state.index.tz_convert(stamps.tz)
+            elif state.index.tz is not None:
+                state.index = state.index.tz_convert('UTC').tz_localize(None)
+            for column in state.columns:
+                Z[str(column)] = state[column].reindex(stamps).to_numpy(dtype=float)
+        return Z
+
+    train_out = network_model_obj.compute_precrash_statistic(train_loader, n_samples=mc_samples,
+                                                             mc_dropout_p=mc_dropout_p)
+    H_train, labels_train = train_out['H_candidate_mc_mean'], train_out['labels']
+    H_val, labels_val = precrash_report['reference']['H'], precrash_report['reference']['labels']
+    fixed_centre = precrash_report['H_normal']
+    T_train = statistic_for_block(H_train, labels_train, np.array([]), np.array([]), benchmark_window, fixed_centre)
+    T_val = statistic_for_block(H_val, labels_val, H_train, labels_train, benchmark_window, fixed_centre)
+    fit_targets = [network_model_obj.horizon_targets(loader, horizons_steps) for loader in (train_loader, val_loader)]
+    fit_controls = [controls_for(loader) for loader in (train_loader, val_loader)]
+    fit_block = {
+        'T': np.r_[T_train, T_val],
+        'rho': np.r_[compute_spectral_radius_per_window(network_model_obj, train_loader, network_table),
+                     compute_spectral_radius_per_window(network_model_obj, val_loader, network_table)],
+        'Z': {name: np.r_[fit_controls[0][name], fit_controls[1][name]] for name in fit_controls[0]},
+        'horizon_targets': {k: {key: np.r_[fit_targets[0][k][key], fit_targets[1][k][key]] for key in ('y', 'eligible')}
+                            for k in fit_targets[0]}}
+    rho_t = compute_spectral_radius_per_window(network_model_obj, test_loader, network_table)
+    score_block = {'T': precrash_out['T_mc_mean'], 'rho': rho_t, 'Z': controls_for(test_loader),
+                   'horizon_targets': precrash_report['horizon_targets']}
+    incremental_report = run_incremental_value_analysis(
+        fit=fit_block, score=score_block, block_len=precrash_report['settings']['block_len'],
+        n_bootstrap=n_bootstrap, verbose=verbose)
+    results['rho'] = rho_t
+    results['incremental_report'] = incremental_report
+    print_incremental_summary(incremental_report)
+    if make_plots:
+        plot_incremental_value(incremental_report, outdir=figures_dir)
+    ####################################################################################################################
+    ############                                   ABLATION LADDER                                  #####################
+    ####################################################################################################################
+    if run_ablation:
+        ablation_report = run_ablation_ladder(network_model_obj, test_loader, horizons_steps=horizons_steps,
+                                              n_samples=mc_samples, mc_dropout_p=mc_dropout_p,
+                                              alpha_level=alpha_levels, verbose=verbose)
+        results['ablation_report'] = ablation_report
+        print_ablation_summary(ablation_report)
+        if make_plots:
+            plot_ablation_ladder(ablation_report, outdir=figures_dir)
+    results['report_path'] = write_precrash_report(results, os.path.join(figures_dir, 'precrash_report.md'))
+    return results
+
+
+def pool_walk_forward(folds: list, n_bootstrap: int = 1000, seed: int = 0) -> dict:
+    """
+    Pools the out-of-sample (test) windows of the walk-forward folds, in time order, and recomputes
+    size, power and the incremental-value test on the pooled sample. Every window was scored by a
+    model, a benchmark and logistic models fitted only on data that precede its own fold's test block.
+    """
+    reports = [f['precrash_report'] for f in folds]
+    alphas = reports[0]['settings']['alpha_levels']
+    cat = lambda get: np.concatenate([np.asarray(get(r)) for r in reports])
+    bench = {'T': cat(lambda r: r['benchmark']['T']), 'centre': cat(lambda r: r['benchmark']['centre']),
+             'p_value': cat(lambda r: r['benchmark']['p_value']), 'pool_size': cat(lambda r: r['benchmark']['pool_size']),
+             'crit': {a: cat(lambda r: r['benchmark']['crit'][a]) for a in alphas}}
+    labels = cat(lambda r: r['statistic']['labels'])
+    targets = {k: {key: cat(lambda r: r['horizon_targets'][k][key]) for key in ('y', 'eligible')}
+               for k in reports[0]['horizon_targets']}
+    block_len = reports[0]['settings']['block_len']
+    pooled = {'benchmark': bench, 'labels': labels, 'horizon_targets': targets,
+              'size': assess_size(bench, labels, block_len, reports[0]['settings']['n_block_boot'], seed),
+              'power': assess_power(bench, targets, seed=seed), 'incremental': {}}
+    # classification head: pooled out-of-sample AUC
+    y, p = (np.concatenate([f['classifier_oos'][i] for f in folds]) for i in (0, 1))
+    pooled['classifier_auc'] = float(roc_auc_score(y, p)) if len(np.unique(y)) > 1 else float('nan')
+    # incremental value: pool each fold's out-of-sample probabilities (models refitted in every fold)
+    for k in targets:
+        parts = [f['incremental_report'][k]['oos'] for f in folds
+                 if 'oos' in f.get('incremental_report', {}).get(k, {})
+                 and all(v is not None for v in f['incremental_report'][k]['oos']['prob'].values())]
+        if not parts:
+            pooled['incremental'][k] = {'warning': 'no fold had crash onsets in both its fitting and its test block'}
+            continue
+        y_k = np.concatenate([q['y'] for q in parts])
+        prob = {name: np.concatenate([q['prob'][name] for q in parts]) for name in parts[0]['prob']}
+        paired = lambda base, chal: _bootstrap_auc_brier_diff(y_k, prob[base], prob[chal], n_bootstrap=n_bootstrap,
+                                                              seed=seed, block_len=block_len) \
+            if base in prob and chal in prob else None
+        pooled['incremental'][k] = {
+            'n_folds_used': len(parts), 'n_test': int(len(y_k)), 'n_pos_test': int(y_k.sum()),
+            'auc': {name: float(roc_auc_score(y_k, v)) for name, v in prob.items()},
+            'incremental_H_given_rho': paired('rho', 'combined'),
+            'incremental_H_given_rho_and_state': paired('rho_plus_state', 'combined_plus_state'),
+            'incremental_H_given_rho_and_controls': paired('rho_plus_controls', 'combined_plus_controls')}
+    return pooled
+
+
+def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: str) -> str:
+    """Writes the pooled walk-forward results and the per-fold table to a Markdown file."""
+    ci = lambda c: f"[{c[0]:.3f}, {c[1]:.3f}]"
+    num = lambda x, fmt='.3f': 'n/a' if x is None or not np.isfinite(x) else format(x, fmt)
+    labels = pooled['labels']
+    out = ["# PreCrash test -- walk-forward (expanding-window) report", "",
+           "## Design", "",
+           f"- {settings['n_folds']} folds. The last {settings['oos_frac']:.0%} of the samples is cut into "
+           f"{settings['n_folds']} consecutive test blocks.",
+           "- In each fold the forecast model is retrained from scratch on every sample before the validation block "
+           f"(expanding window), selected on the validation block ({settings['val_frac']:.0%} of the sample, just "
+           "before the test block), and evaluated on the test block only.",
+           "- The benchmark (`H_bar^N`, `F_0`) and the logistic models of the incremental-value test are re-estimated "
+           "in every fold from data that precede the fold's test block.",
+           f"- A purge gap of {settings['embargo']} samples is dropped before every validation and test block.",
+           "- Pooled results concatenate the test blocks of all folds in time order; no window is used twice.", "",
+           "## Folds", "",
+           "| fold | train | val | test | test period | pre-crash windows | onsets t+1 | val graph loss (model / "
+           "persistence) | skill vs persistence | AUC of T t+1 | AUC of rho t+1 | classifier AUC | baseline AUC |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for f in folds:
+        k1 = next(iter(f['precrash_report']['horizon_targets']))
+        tg = f['precrash_report']['horizon_targets'][k1]
+        inc = f.get('incremental_report', {}).get(k1, {})
+        out.append(f"| {f['fold'] + 1} | {f['n_train']} | {f['n_val']} | {f['n_test']} | {f['test_start']} to "
+                   f"{f['test_end']} | {int(np.sum(f['precrash_report']['statistic']['labels'] == 1))} | "
+                   f"{int(np.sum(tg['eligible'] & (tg['y'] == 1)))} | {num(f['val_graph_loss'], '.5f')} / "
+                   f"{num(f['val_graph_loss_persistence'], '.5f')} | {num(f['graph_diagnostics']['skill_vs_persistence'], '+.3f')} | "
+                   f"{num(f['precrash_report']['power']['auc'][k1])} | {num(inc.get('auc', {}).get('rho'))} | "
+                   f"{num(f['test_metrics']['auc'])} | {num(f['baseline'].get('test'))} |")
+    out += ["", "## Pooled out-of-sample results", "",
+            f"{len(labels)} test windows: {int(np.sum(labels == 0))} normal, {int(np.sum(labels == 1))} pre-crash. "
+            f"Pooled AUC of the classification head: {num(pooled['classifier_auc'])}.", "",
+            "### 1. Size", "", "| alpha | empirical size | 95% CI | alpha inside CI |", "|---|---|---|---|"]
+    for a, r in pooled['size'].items():
+        out.append(f"| {a:g} | n/a | n/a | n/a |" if 'warning' in r else
+                   f"| {a:g} | {r['size']:.3f} | {ci(r['size_ci'])} | {'yes' if r['alpha_in_ci'] else 'NO'} |")
+    out += ["", "### 2. Power by horizon (crash onsets only)", "",
+            "| alpha | horizon | power | 95% CI | false-positive rate | pre-crash windows | crash episodes |",
+            "|---|---|---|---|---|---|---|"]
+    for a, by_k in pooled['power']['by_alpha'].items():
+        for k, r in by_k.items():
+            out.append(f"| {a:g} | t+{k} | n/a | n/a | n/a | {r['warning']} | |" if 'warning' in r else
+                       f"| {a:g} | t+{k} | {r['power']:.3f} | {ci(r['power_ci'])} | {r['false_positive_rate']:.3f} | "
+                       f"{r['n_pre_crash']} | {r['n_episodes']} |")
+    out += ["", "AUC of T (threshold-free): " + ", ".join(f"t+{k}: {num(v)}" for k, v in pooled['power']['auc'].items()),
+            "", "### 3. Incremental value over the correlation spectral radius", "",
+            "| horizon | AUC rho | AUC T | AUC rho + T | delta AUC (T given rho) | p | AUC rho + drawdown | "
+            "delta AUC (T given rho + drawdown) | p | delta AUC (T given rho + all controls) | p | "
+            "scored on (onsets) | folds used |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for k, r in pooled['incremental'].items():
+        if 'warning' in r:
+            out.append(f"| t+{k} | {r['warning']} | | | | | | | | | | | |")
+            continue
+        d, d2 = r['incremental_H_given_rho'], r['incremental_H_given_rho_and_controls']
+        d1 = r['incremental_H_given_rho_and_state']
+        g = lambda x, key, fmt: num(x[key], fmt) if x else 'n/a'
+        out.append(f"| t+{k} | {num(r['auc']['rho'])} | {num(r['auc']['H'])} | {num(r['auc']['combined'])} | "
+                   f"{g(d, 'mean_delta_auc', '+.3f')} | {g(d, 'p_value_auc', '.3f')} | "
+                   f"{num(r['auc'].get('rho_plus_state'))} | {g(d1, 'mean_delta_auc', '+.3f')} | "
+                   f"{g(d1, 'p_value_auc', '.3f')} | {g(d2, 'mean_delta_auc', '+.3f')} | "
+                   f"{g(d2, 'p_value_auc', '.3f')} | {r['n_test']} ({r['n_pos_test']}) | {r['n_folds_used']} |")
+    out += ["", "Pooled AUCs rank the out-of-sample probabilities of all folds together; each fold's probabilities "
+            "come from logistic models fitted on that fold's training and validation blocks. p-values are one-sided "
+            "paired block-bootstrap p-values for H0: T adds no out-of-sample AUC. \"rho + drawdown\" uses the "
+            "market-state controls only; \"all controls\" adds density and total edge weight, which are computed "
+            "from the same graph as T.", "",
+            "Statistic: " + ("entropy of the graph observed at t (no model)."
+                             if settings.get('statistic_source') == 'observed' else
+                             "entropy of the model's one-step-ahead forecast graph."), "",
+            "The full report of each fold is in `fold_<k>/precrash_report.md`.", ""]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, 'w') as fh:
+        fh.write("\n".join(out))
+    print(f"[write_walk_forward_report] saved {path}")
+    return path
+
+
+def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_period: int,
+                     start_date: str, end_date: str, n_folds: int = 4, oos_frac: float = 0.5, val_frac: float = 0.2,
+                     figures_dir: str = None, mc_samples: int = 30, mc_dropout_p=None, validation_kwargs: dict = None,
+                     n_bootstrap: int = 1000, glasso_cache_path: str = 'auto', verbose: bool = True,
+                     **pipeline_kwargs) -> dict:
+    """
+    Expanding-window (walk-forward) evaluation of the PreCrash test: run_pipeline is run once per fold
+    with the split of walk_forward_split (model retrained on a growing history, tested on the next
+    block), then the test blocks are pooled (pool_walk_forward) and written to
+    <figures_dir>/walk_forward_report.md. Each fold's own report goes to <figures_dir>/fold_<k>/.
+
+    The GLASSO fits and the transfer-entropy graphs are computed once and shared by all folds; only
+    the model training and the checks are repeated. To keep that affordable, the robustness grid and the
+    MC-convergence check are reduced to the reported inference setting in each fold and the ablation
+    ladder is skipped (pass validation_kwargs / run_ablation=True to change this); figures are not drawn
+    per fold. Other keyword arguments are passed to run_pipeline.
+    """
+    figures_dir = figures_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figures')
+    if glasso_cache_path == 'auto':
+        glasso_cache_path = os.path.join(figures_dir, 'glasso_fits.pkl')
+    vkw = dict(mc_dropout_p_grid=(mc_dropout_p,), n_samples_grid=(mc_samples,), M_values=(mc_samples,))
+    vkw.update(validation_kwargs or {})
+    pipeline_kwargs.setdefault('run_ablation', False)
+    pipeline_kwargs.setdefault('make_plots', False)
+    model = pipeline_kwargs.pop('network_model_obj', None) or NetworkModel(start_date=start_date, end_date=end_date)
+    folds = []
+    for fold in range(n_folds):
+        print("\n" + "#" * 100 + f"\n# WALK-FORWARD FOLD {fold + 1} / {n_folds}\n" + "#" * 100)
+        split = functools.partial(walk_forward_split, fold=fold, n_folds=n_folds, val_frac=val_frac, oos_frac=oos_frac)
+        res = run_pipeline(network_table=network_table, crash_labels=crash_labels, intraday_period=intraday_period,
+                           start_date=start_date, end_date=end_date, val_frac=val_frac, mc_samples=mc_samples,
+                           mc_dropout_p=mc_dropout_p, validation_kwargs=vkw, n_bootstrap=n_bootstrap,
+                           figures_dir=os.path.join(figures_dir, f'fold_{fold + 1}'), network_model_obj=model,
+                           glasso_cache_path=glasso_cache_path, split=lambda n, embargo, s=split: s(n, embargo=embargo),
+                           verbose=verbose, **pipeline_kwargs)
+        if 'precrash_report' not in res:
+            raise RuntimeError(f"walk-forward fold {fold + 1} has an empty test block; use fewer folds.")
+        stamps = model.sample_timestamps(model.tgnn_test_loader, which='last_input')
+        selected = [h for h in model.tgnn_history if np.isfinite(h['val_graph_loss'])]
+        best = min(selected[9:] or selected, key=lambda h: h['val_graph_loss'])
+        res.pop('model')                       # the model object is refitted by the next fold
+        res.update({'fold': fold, 'n_train': len(model.tgnn_train_indices), 'n_val': len(model.tgnn_val_indices),
+                    'n_test': len(model.tgnn_test_indices), 'test_start': str(stamps[0]), 'test_end': str(stamps[-1]),
+                    'val_graph_loss': best['val_graph_loss'],
+                    'val_graph_loss_persistence': best['val_graph_loss_persistence']})
+        folds.append(res)
+    pooled = pool_walk_forward(folds, n_bootstrap=n_bootstrap)
+    settings = {'n_folds': n_folds, 'oos_frac': oos_frac, 'val_frac': val_frac, 'embargo': model.tgnn_embargo,
+                'statistic_source': model.statistic_source}
+    path = write_walk_forward_report(folds, pooled, settings, os.path.join(figures_dir, 'walk_forward_report.md'))
+    return {'folds': folds, 'pooled': pooled, 'settings': settings, 'report_path': path}
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Script running all analyses presented in the paper')
+    parser.add_argument('--target_path', type=str, help='Target directory to read data from.', default='./data_centre')
+    parser.add_argument('--start_date', help='Start date', default='2025-01-01', type=str)
+    parser.add_argument('--end_date', help='End date', default='2026-01-01', type=str)
+    parser.add_argument('--freq', default='5m', type=str,
+                        help='Bar size of the series the graphs are estimated on (polars notation: 5m, 1h). '
+                             'Default 5m.')
+    parser.add_argument('--cpu_count', type=int, default=2,
+                        help='Number of processes to use for the GLASSO training loop.')
+    parser.add_argument('--L', type=int, default=7,
+                        help='Number of consecutive graphs in each input sequence (7 = the last 7 hours of hourly '
+                             'graphs). It sets the estimation window (L days) only when --window_hours is 0.')
+    parser.add_argument('--uncertainty_type', type=str, default='rv', help='Which uncertainty type to run analyses for')
+    parser.add_argument('--crash_share', type=float, default=.1,
+                        help='Share of training-period bars in the crash state; sets the threshold of the '
+                             'volatility-scaled drawdown that defines a crash (see add_drawdown_dummy).')
+    parser.add_argument('--mc_samples', type=int, default=30, help='Number of MC dropout forward passes.')
+    parser.add_argument('--mc_dropout_p', type=float, default=None,
+                        help='Optional dropout override for MC dropout inference (e.g. 0.3).')
+    parser.add_argument('--no_plots', action='store_true', help='Skip writing PDF figures.')
+    parser.add_argument('--horizons_steps', type=int, nargs='+', default=[1, 2, 3],
+                        help='Forecast horizons, in bars of --freq, at which power is reported.')
+    parser.add_argument('--alpha_levels', type=float, nargs='+', default=[0.01, 0.05, 0.1],
+                        help='Significance levels of the PreCrash test.')
+    parser.add_argument('--val_frac', type=float, default=0.2,
+                        help='Share of samples in the validation block (estimates H_bar^N and F_0).')
+    parser.add_argument('--figures_dir', type=str, default=None,
+                        help='Where figures and precrash_report.md are written (default: ./figures next to this file).')
+    parser.add_argument('--entropy_top_k', type=int, default=0,
+                        help='Graph entropy uses each node\'s top-k outgoing edges (default 0 = every edge that '
+                             'survives the noise floor).')
+    parser.add_argument('--benchmark_window_days', type=float, default=30,
+                        help='Rolling benchmark: H_bar^N and the critical value come from the normal windows of '
+                             'the previous this-many days (0 = fixed benchmark from the validation block).')
+    parser.add_argument('--no_glasso_cache', action='store_true',
+                        help='Do not save / reuse the GLASSO fits (<figures_dir>/glasso_fits.pkl).')
+    parser.add_argument('--graph_freq', type=str, default='1h',
+                        help='Spacing of the graphs and of the crash labels. Default 1h; must not be finer than '
+                             '--freq.')
+    parser.add_argument('--window_hours', type=float, default=24,
+                        help='Hours of data each graph is estimated on. Default 24; 0 = L days (the earlier '
+                             'behaviour).')
+    parser.add_argument('--te_surrogates', type=int, default=20,
+                        help='Noise floor for transfer entropy: keep an edge only if it exceeds the 95th percentile '
+                             'of this many time-shuffles of the source series (default 20; 0 = off, every edge '
+                             'kept).')
+    parser.add_argument('--statistic_source', type=str, default='observed', choices=['observed', 'forecast'],
+                        help='Graph whose entropy defines the statistic: observed = the graph at t (default; the '
+                             'model forecast is reported as a comparison); forecast = the model forecast of the '
+                             'graph at t+1.')
+    parser.add_argument('--walk_forward_folds', type=int, default=4,
+                        help='Expanding-window evaluation: retrain the model this many times on a growing history, '
+                             'each time testing on the next block, and pool the test blocks (writes '
+                             'walk_forward_report.md). Default 4; 0 = single train / validation / test split.')
+    parser.add_argument('--oos_frac', type=float, default=0.5,
+                        help='Walk-forward only: share of the sample covered by the pooled test blocks.')
+    args = parser.parse_args()
+    date_range = pd.date_range(start=args.start_date, end=args.end_date, inclusive='left')
+    training_end_date = date_range[int(.7 * (len(date_range)))]
+    test_frac = round(1 - ((date_range.get_loc(training_end_date) + 1) / len(date_range)), 2)
+    if args.walk_forward_folds:
+        # the crash threshold is calibrated on the bars that precede the FIRST test block
+        test_frac = args.oos_frac - args.val_frac
+    # The crash threshold is set on the training share of the sample only, so validation and test
+    # labels do not depend on their own data. DataReader prints the threshold, the crash share and
+    # the number of crash episodes (the [add_drawdown_dummy] line).
+    data_reader_obj = DataReader(target_path=args.target_path, start_date=args.start_date, end_date=args.end_date,
+                                 freq=args.freq, crash_share=args.crash_share,
+                                 calibration_frac=1 - args.val_frac - test_frac)
+    data_reader_obj.uncertainty_type = args.uncertainty_type
+    network_table = data_reader_obj.network_table.collect().to_pandas().set_index(['underlying_name', 'timestamp'])
+    network_table = network_table.stack().reset_index([0, -1]).rename(columns={'level_2': 'features', 0: 'values'})
+    network_table = pd.pivot(network_table, columns=['underlying_name', 'features'], values='values').sort_index()
+    # One 0/1 crash-state flag per bar, observable at that bar (volatility-scaled trailing drawdown);
+    # the label of a window is the flag one bar after its last input.
+    bars_per_day = data_reader_obj.intraday_periods
+    label_reader_obj = data_reader_obj
+    if args.graph_freq and pd.to_timedelta(args.graph_freq) != pd.to_timedelta(args.freq):
+        if pd.to_timedelta(args.graph_freq) < pd.to_timedelta(args.freq):
+            raise ValueError("--graph_freq must not be finer than --freq")
+        # crash flag (and its scaled drawdown) on the graph grid; the network table stays on the fine grid
+        label_reader_obj = DataReader(target_path=args.target_path, start_date=args.start_date, end_date=args.end_date,
+                                      freq=args.graph_freq, crash_share=args.crash_share,
+                                      calibration_frac=1 - args.val_frac - test_frac)
+        graph_grid = network_table.loc[network_table.index == network_table.index.floor(pd.to_timedelta(args.graph_freq))]
+    else:
+        args.graph_freq, graph_grid = None, network_table
+    graphs_per_day = label_reader_obj.intraday_periods
+    crash_labels = prepare_crash_labels(label_reader_obj.drawdown['drawdown_dummy'], graph_grid)
+    window_bars = int(round(args.window_hours * bars_per_day / 24)) if args.window_hours else args.L * bars_per_day
+    usable = len(graph_grid) - int(np.ceil(window_bars * graphs_per_day / bars_per_day)) - args.L
+    print(f"[main] {network_table.shape[0]} bars x {network_table.shape[1]} series at freq={args.freq}; one graph per "
+          f"{args.graph_freq or args.freq}, each estimated on {window_bars} bars ({window_bars / bars_per_day * 24:.0f} "
+          f"hours); sequences of L={args.L} graphs; about {max(usable, 0)} samples after the warm-up; "
+          + (f"walk-forward with {args.walk_forward_folds} folds over the last {args.oos_frac:.0%} of the sample"
+             if args.walk_forward_folds else
+             f"split train/val/test = {1 - args.val_frac - test_frac:.2f}/{args.val_frac:.2f}/{test_frac:.2f}"))
+    if window_bars < 100:
+        raise ValueError(f"Each graph would be estimated on {window_bars} bars, too few for transfer entropy between "
+                         f"{network_table.shape[1]} series. Use a longer --window_hours or a finer --freq.")
+    if usable < 0.5 * len(graph_grid):
+        raise ValueError(f"The estimation window of {window_bars} bars ({window_bars / bars_per_day:.0f} days) leaves "
+                         f"fewer than half of the sample as usable graphs. Use a smaller --L or set --window_hours.")
+    default_graphs = not (args.graph_freq or args.window_hours or args.te_surrogates)
+    figures_dir = args.figures_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figures')
+    # the GLASSO fits depend on the bars and the window, so each configuration gets its own cache file
+    cache_name = 'glasso_fits.pkl' if default_graphs or not (args.graph_freq or args.window_hours) else \
+        f"glasso_fits_{args.freq}_{args.graph_freq or args.freq}_{window_bars}bars.pkl"
+    common = dict(network_table=network_table, crash_labels=crash_labels,
+                 intraday_period=bars_per_day, start_date=args.start_date,
+                 end_date=args.end_date, L=args.L, cpu_count=args.cpu_count, val_frac=args.val_frac,
+                 horizons_steps=tuple(args.horizons_steps),
+                 alpha_levels=tuple(args.alpha_levels), mc_samples=args.mc_samples,
+                 mc_dropout_p=args.mc_dropout_p, make_plots=not args.no_plots, figures_dir=figures_dir,
+                 glasso_cache_path=None if args.no_glasso_cache else os.path.join(figures_dir, cache_name),
+                 window_bars=window_bars, graph_freq=args.graph_freq, te_surrogates=args.te_surrogates,
+                 statistic_source=args.statistic_source,
+                 entropy_top_k=args.entropy_top_k,
+                 benchmark_window=int(round(args.benchmark_window_days * graphs_per_day)) or None,
+                 # current scaled drawdown (observable at each bar) as a control in the incremental-value test
+                 crash_state=label_reader_obj.drawdown[['scaled_drawdown']])
+    if args.walk_forward_folds:
+        common.pop('make_plots')
+        run_walk_forward(n_folds=args.walk_forward_folds, oos_frac=args.oos_frac, **common)
+    else:
+        run_pipeline(test_frac=test_frac, **common)
