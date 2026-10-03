@@ -1,3 +1,9 @@
+from __future__ import annotations
+
+import os
+import pickle
+import types
+
 from sklearn.covariance import graphical_lasso as glasso
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
 import optuna
@@ -84,60 +90,152 @@ def training_glasso(timestamp: pd.Timestamp, emp_corr: pd.DataFrame):
     return timestamp, study
 
 
-def transfer_entropy_matrix(df: pd.DataFrame, n_bins: int = 5, lag: int = 1) -> pd.DataFrame:
+def _adaptive_n_bins(n_obs: int, max_bins: int = 5, min_count_per_cell: int = 5) -> int:
+    """
+    Transfer entropy here is estimated via a discretized conditional mutual information
+    over a (source, target, target_lag) joint table with n_bins**3 possible cells. With too
+    few observations relative to that cell count, the empirical distribution is dominated by
+    sampling noise rather than real structure (e.g. n_bins=5 -> 125 cells needs FAR more than
+    the ~24 hourly points a single day provides). This shrinks n_bins so that, on average,
+    each joint cell has at least `min_count_per_cell` observations, rather than silently
+    returning a high-variance estimate.
+    """
+    if n_obs <= 0:
+        return 2
+    max_feasible = int((n_obs / min_count_per_cell) ** (1 / 3))
+    return int(np.clip(max_feasible, 2, max_bins))
+
+
+def _te_from_codes(x: np.ndarray, y: np.ndarray, z: np.ndarray, b: int) -> np.ndarray:
+    """
+    Plug-in conditional mutual information I(x ; y | z) in nats for discretised series with `b`
+    bins. `y` may be 1-D (one value returned) or 2-D with one source series per row (one value per
+    row), so the surrogate sources of a pair are evaluated in a single pass.
+    """
+    y2 = np.atleast_2d(y)
+    S, n = y2.shape
+    codes = (x + z * b * b)[None, :] + y2 * b + (np.arange(S) * b ** 3)[:, None]
+    c = np.bincount(codes.ravel(), minlength=S * b ** 3).reshape(S, b, b, b).astype(float)   # [s, z, y, x]
+    c_z = c.sum(axis=(2, 3), keepdims=True)
+    c_xz = c.sum(axis=2, keepdims=True)
+    c_yz = c.sum(axis=3, keepdims=True)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        # the 1/n factors cancel inside the log; empty cells contribute 0
+        terms = np.where(c > 0, (c / n) * np.log((c * c_z) / (c_xz * c_yz)), 0.0)
+    return np.maximum(terms.sum(axis=(1, 2, 3)), 0.0)
+
+
+def transfer_entropy_matrix_numpy(df: pd.DataFrame, n_bins: int = 5, lag: int = 1,
+                                  min_count_per_cell: int = 5, min_obs: int = 30,
+                                  n_surrogates: int = 0, surrogate_quantile: float = 0.95,
+                                  seed: int = 0) -> pd.DataFrame:
+    """
+    Discretized transfer entropy TE_{i -> j} = I(X_j,t ; X_i,t-lag | X_j,t-lag), in nats.
+
+    Entry [i, j] is the TE from source i to target j. Pairs with fewer than `min_obs`
+    jointly-valid observations are left at 0 ("no evidence of an edge").
+
+    n_surrogates > 0 -> EFFECTIVE transfer entropy with a noise floor (Marschinski & Kantz, 2002).
+    The plug-in estimator is biased upwards: on a finite sample it is positive for every pair, even
+    between unrelated series. For each pair the source series is therefore shuffled in time
+    `n_surrogates` times, which destroys any source -> target dependence while keeping both
+    marginal distributions and the target's own dynamics. The edge is kept only if its TE exceeds
+    the `surrogate_quantile` quantile of the shuffled values, and its weight is the excess over the
+    shuffled mean, TE - mean(TE_shuffled); every other edge is set to exactly 0. The graph is then
+    sparse: an edge means "more flow than chance produces on this sample".
+    """
+    if lag < 1:
+        raise ValueError(f"lag must be >= 1 (got {lag})")
     data = df.copy()
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = ['_'.join(str(x) for x in col if str(x) != '') for col in data.columns]
     data = data.select_dtypes(include=np.number)
-    discrete = pd.DataFrame(index=data.index)
-    for col in data.columns:
-        x = data[col]
-        valid = x.dropna()
-        try:
-            bins = pd.qcut(valid, q=n_bins, labels=False, duplicates='drop')
-            discrete.loc[valid.index, col] = bins
-        except ValueError:
-            ranks = valid.rank(method='average')
-            discrete.loc[valid.index, col] = pd.qcut(ranks, q=n_bins, labels=False, duplicates='drop')
-    discrete = discrete.astype('Int64')
-    variables = discrete.columns
-    n_variables = len(variables)
-    te_matrix = np.zeros((n_variables, n_variables), dtype=float)
 
-    def conditional_mutual_information(x, y, z):
-        table_xyz = pd.DataFrame({'x': x, 'y': y, 'z': z}).dropna().value_counts().rename('count')
-        if len(table_xyz) == 0:
-            return np.nan
-        total = table_xyz.sum()
-        p_xyz = table_xyz / total
-        p_xz = table_xyz.groupby(level=['x', 'z']).sum() / total
-        p_yz = table_xyz.groupby(level=['y', 'z']).sum() / total
-        p_z = table_xyz.groupby(level=['z']).sum() / total
-        te = 0.0
-        for (xi, yi, zi), pxyz in p_xyz.items():
-            pxz = p_xz.loc[(xi, zi)]
-            pyz = p_yz.loc[(yi, zi)]
-            pz = p_z.loc[zi]
-            te += pxyz * np.log((pxyz * pz) / (pxz * pyz))
-        return float(te)
-    for i, source in enumerate(variables):
-        for j, target in enumerate(variables):
+    n_obs = len(data.dropna(how='all'))
+    effective_n_bins = _adaptive_n_bins(n_obs, max_bins=n_bins, min_count_per_cell=min_count_per_cell)
+
+    columns = data.columns
+    n_vars = len(columns)
+    raw_arr = data.to_numpy(dtype=float)
+    te_matrix = np.zeros((n_vars, n_vars), dtype=float)
+    if raw_arr.shape[0] <= lag or n_vars < 2:
+        return pd.DataFrame(te_matrix, index=columns, columns=columns)
+
+    # Quantile binning per column (0 .. effective_n_bins-1), NaNs tracked by valid_mask.
+    discrete_arr = np.zeros_like(raw_arr, dtype=np.int64)
+    valid_mask = np.isfinite(raw_arr)
+    for c in range(n_vars):
+        v_mask = valid_mask[:, c]
+        if not np.any(v_mask):
+            continue
+        vals = raw_arr[v_mask, c]
+        quantiles = np.percentile(vals, np.linspace(0, 100, effective_n_bins + 1))
+        discrete_arr[v_mask, c] = np.clip(np.digitize(vals, quantiles[1:-1]), 0, effective_n_bins - 1)
+
+    b = effective_n_bins
+    rng = np.random.default_rng(seed)
+    for i in range(n_vars):          # source
+        for j in range(n_vars):      # target
             if i == j:
                 continue
-            target_t = discrete[target]
-            target_lag = target_t.shift(lag)
-            source_lag = discrete[source].shift(lag)
-            valid = pd.concat([target_t.rename('target'), source_lag.rename('source'), target_lag.rename('target_lag')],
-                              axis=1).dropna()
-            te_matrix[i, j] = conditional_mutual_information(valid['target'].astype(int),
-                                                             valid['source'].astype(int),
-                                                             valid['target_lag'].astype(int))
-    return pd.DataFrame(te_matrix, index=variables, columns=variables)
+            combined_valid = valid_mask[lag:, j] & valid_mask[:-lag, i] & valid_mask[:-lag, j]
+            n_samples = int(combined_valid.sum())
+            if n_samples < min_obs:
+                continue
+            x = discrete_arr[lag:, j][combined_valid]    # target_t
+            y = discrete_arr[:-lag, i][combined_valid]   # source_{t-lag}
+            z = discrete_arr[:-lag, j][combined_valid]   # target_{t-lag}
+            if n_surrogates <= 0:
+                te_matrix[i, j] = float(_te_from_codes(x, y, z, b)[0])
+                continue
+            shuffled = rng.permuted(np.tile(y, (n_surrogates, 1)), axis=1)
+            values = _te_from_codes(x, np.vstack([y[None, :], shuffled]), z, b)
+            te, null = float(values[0]), values[1:]
+            if te > np.quantile(null, surrogate_quantile):
+                te_matrix[i, j] = max(0.0, te - float(null.mean()))
+
+    return pd.DataFrame(te_matrix, index=columns, columns=columns)
 
 
-def graph_entropy(te_matrix: np.ndarray) -> float:
+# Single public name used by the rest of the pipeline. (The old pandas implementation that
+# used to live here, commented out, was the only definition of `transfer_entropy_matrix`, so
+# every call site raised NameError -- which a bare `except Exception` then silently turned
+# into "no TE data" for every timestamp.)
+transfer_entropy_matrix = transfer_entropy_matrix_numpy
+
+
+def graph_entropy(te_matrix: np.ndarray, top_k: Optional[int] = None, normalise: str = 'support') -> float:
+    """
+    H(G) = mean over nodes with positive outflow of the normalised Shannon entropy of the
+    node's outgoing-flow distribution: -sum_j p_ij log p_ij / log d_i, with d_i the number of
+    targets with p_ij > 0 (a node with d_i <= 1 contributes 0). H is in [0, 1].
+
+    top_k: if given, only each node's `top_k` largest outgoing edges are kept (the rest are set
+    to zero and the row is renormalised) before the entropy is taken, so H measures how evenly a
+    node spreads its flow over its STRONGEST links rather than over every pair, most of which
+    carry only estimation noise. None keeps every edge (the previous behaviour).
+
+    normalise: 'support' (default) divides a node's entropy by log d_i, as above. 'size' divides by
+    log(n - 1), the entropy of flow spread evenly over EVERY other node. On a dense graph the two
+    are identical (d_i = n - 1). On a sparse graph (noise-floor filtered) they differ: under
+    'support' a node with two equal edges scores 1, the same as a node feeding all the others
+    equally; under 'size' it scores log 2 / log(n - 1), so H measures how DIFFUSE the significant
+    flow is -- how many targets it reaches as well as how evenly. 'size' is also what makes a
+    realised sparse graph comparable with its (dense) model forecast.
+    """
+    if normalise not in ('support', 'size'):
+        raise ValueError(f"normalise must be 'support' or 'size' (got {normalise!r})")
     te = te_matrix.copy().astype(float)
     np.fill_diagonal(te, 0.0)
+    if top_k is not None and 0 < top_k < te.shape[1] - 1:
+        # zero everything below each row's top_k-th largest entry
+        kth = np.partition(te, -top_k, axis=1)[:, -top_k][:, None]
+        te = np.where(te >= kth, te, 0.0)
+        # ties at the threshold could keep more than top_k entries: trim to exactly top_k
+        over = np.where((te > 0).sum(axis=1) > top_k)[0]
+        for i in over:
+            keep = np.argsort(-te[i], kind='stable')[:top_k]
+            row = np.zeros_like(te[i]); row[keep] = te[i, keep]; te[i] = row
     out_flow = te.sum(axis=1)
     v_plus = np.where(out_flow > 0)[0]
     if len(v_plus) == 0:
@@ -150,12 +248,20 @@ def graph_entropy(te_matrix: np.ndarray) -> float:
             node_entropies[idx] = 0.0
             continue
         p_nonzero = p_i[p_i > 0]
-        node_entropies[idx] = -np.sum(p_nonzero * np.log(p_nonzero)) / np.log(d_i)
+        denom = np.log(d_i) if normalise == 'support' else np.log(max(te.shape[1] - 1, 2))
+        node_entropies[idx] = -np.sum(p_nonzero * np.log(p_nonzero)) / denom
     return float(node_entropies.mean())
 
 
 def precrash_statistic(te_normal: np.ndarray, te_candidate: np.ndarray) -> float:
-    return graph_entropy(te_normal) - graph_entropy(te_candidate)
+    """
+    Entropy-increase crash statistic.
+
+    T > 0  <=>  H(G_candidate) > H(G_normal).
+    Under the pipeline's hypothesis, a positive T is therefore more
+    crash-like.
+    """
+    return graph_entropy(te_candidate) - graph_entropy(te_normal)
 
 
 def build_node_vocabulary(alive_node_ids: Sequence[Sequence[str]]) -> Dict[str, int]:
@@ -235,27 +341,16 @@ def mc_dropout_predict(model: nn.Module, loader, device, n_samples: int = 30):
     return {'mean_prob': mean_prob, 'std_prob': std_prob, 'targets': all_targets, 'all_probs': all_probs}
 
 
-def reconstruct_candidate_graph(node_states: np.ndarray, node_mask: np.ndarray) -> np.ndarray:
-    """
-    Reconstructs a candidate information-flow graph G^C from a single MC-dropout forward
-    pass's per-node hidden states, via pairwise cosine similarity -- clipped to
-    non-negative (ReLU) so it behaves like a TE weight matrix (TE_ij >= 0), and masked so
-    dead/absent nodes contribute no edges. This is the assumed mechanism turning M
-    stochastic dropout passes into M different candidate graphs (confirmed with the user):
-    the model has no literal "dropout on the TE graph itself" -- TE is computed
-    deterministically from raw price data -- so the stochasticity has to come from the
-    model's own internal (dropout-perturbed) representation of the current state instead.
-    """
-    alive = node_mask > 0
-    n = node_states.shape[0]
-    norms = np.linalg.norm(node_states, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    normed = node_states / norms
-    sim = normed @ normed.T
-    sim = np.clip(sim, 0.0, None)   # ReLU -- keep only positive similarity as "flow"
-    np.fill_diagonal(sim, 0.0)
-    sim = sim * np.outer(alive, alive)
-    return sim
+def reconstruct_candidate_graph(node_states: np.ndarray, node_mask: np.ndarray,
+                                te_decoder: Optional[DirectedTEDecoder] = None) -> np.ndarray:
+    """Compatibility helper for a trained DirectedTEDecoder; prefer TGNN.forecast_graph()."""
+    if te_decoder is None:
+        raise RuntimeError("A trained DirectedTEDecoder is required.")
+    te_decoder.eval()
+    with torch.no_grad():
+        z = torch.as_tensor(node_states, dtype=torch.float32, device=DEVICE).unsqueeze(0)
+        m = torch.as_tensor(node_mask, dtype=torch.float32, device=DEVICE).unsqueeze(0)
+        return te_decoder(z, m)[0].cpu().numpy()
 
 
 @dataclass
@@ -263,6 +358,7 @@ class GraphSnapshot:
     adjacency: torch.Tensor
     node_features: torch.Tensor
     node_mask: torch.Tensor
+    te_graph: torch.Tensor  # row-normalized RAW TE; this is the t+1 forecast target
 
 
 class TemporalGraphDataset(torch.utils.data.Dataset):
@@ -285,12 +381,14 @@ class TemporalGraphDataset(torch.utils.data.Dataset):
             mask = build_alive_mask(ids, self.node_id_to_idx, self.n_max_nodes)
             te_global = scatter_to_global(te, ids, self.node_id_to_idx, self.n_max_nodes)
             pc_global = scatter_to_global(pc, ids, self.node_id_to_idx, self.n_max_nodes)
+            te_target = _row_normalize_te(te_global, mask)
             self.snapshots.append(GraphSnapshot(
                 adjacency=torch.tensor(build_adjacency_from_te(te_global, mask, top_k_edges_per_node),
                                        dtype=torch.float32),
                 node_features=torch.tensor(build_node_features_from_partial_corr(pc_global, mask),
                                            dtype=torch.float32),
                 node_mask=torch.tensor(mask, dtype=torch.float32),
+                te_graph=torch.tensor(te_target, dtype=torch.float32),
             ))
         self.labels = np.asarray(crash_labels, dtype=np.float32)
         self.n_samples = len(self.snapshots) - L
@@ -346,69 +444,263 @@ class GraphEncoder(nn.Module):
 
 
 class TGNN(nn.Module):
+    """
+    Temporal GNN for the explicit one-step-ahead task.
+
+    Input: graphs G_{t-L+1}, ..., G_t.
+    Outputs:
+      1) P(Y_{t+1}=1), and
+      2) a forecast G_hat_{t+1} of the directed, row-normalized TE graph.
+
+    The graph forecast is trained jointly with the crash classifier, so the candidate
+    graph used by the PreCrash statistic is genuinely a forecast of the next state rather
+    than a post-hoc reconstruction of the current state.
+
+    graph_forecast_mode:
+      'residual' (default) -- G_hat_{t+1} = rowsoftmax(log(G_t + eps) + delta), where G_t is
+          the last input's TE graph and delta is learned (initialised at 0, i.e. the forecast
+          starts as smoothed persistence). The target TE graph at t+1 shares all but one
+          lookback row with G_t, so persistence is an extremely strong baseline; a direct
+          decoder collapses to a near-uniform (maximum-entropy) forecast, which makes H(G_hat)
+          -- and therefore T -- essentially constant.
+      'direct' -- previous behaviour: decode node states straight to a row-normalised graph.
+    """
     def __init__(self, n_nodes: int, node_feature_dim: int, gnn_hidden_dim: int = 32,
-                 gnn_layers: int = 2, gru_hidden_dim: int = 64, dropout: float = 0.1):
+                 gnn_layers: int = 2, gru_hidden_dim: int = 64, dropout: float = 0.1,
+                 graph_forecast_mode: str = 'residual'):
         super().__init__()
+        if graph_forecast_mode not in ('residual', 'direct'):
+            raise ValueError(f"graph_forecast_mode must be 'residual' or 'direct' (got {graph_forecast_mode!r})")
+        self.graph_forecast_mode = graph_forecast_mode
         self.encoder = GraphEncoder(node_feature_dim, gnn_hidden_dim, gnn_layers, dropout)
         self.gru = nn.GRU(input_size=gnn_hidden_dim, hidden_size=gru_hidden_dim, batch_first=True)
+        self.node_gru = nn.GRU(input_size=gnn_hidden_dim, hidden_size=gnn_hidden_dim, batch_first=True)
         self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(gru_hidden_dim, 1))
+        # In residual mode the decoder also sees, for every edge, where the edge currently stands and
+        # how it has been moving (see _edge_history_features). Without these it can only add an
+        # adjustment that ignores the edge's current weight, which cannot express even the simplest
+        # improvement on persistence (pulling an unusually strong / weak edge back towards its usual level).
+        self.graph_decoder = DirectedTEDecoder(gnn_hidden_dim, hidden_dim=max(32, 2 * gnn_hidden_dim),
+                                               dropout=dropout, zero_init=(graph_forecast_mode == 'residual'),
+                                               n_pair_features=3 if graph_forecast_mode == 'residual' else 0)
+        # One learned identity vector per node, added to the predicted node states before the graph
+        # decoder. The decoder scores an edge i -> j from the pair (z_i, z_j); when the predicted
+        # states are (near-)identical across nodes every edge gets the same score, which cancels in
+        # the row normalisation, so the forecast cannot move away from the last observed graph.
+        # The identity vectors make every pair distinguishable.
+        self.node_identity = nn.Embedding(n_nodes, gnn_hidden_dim)
+        nn.init.normal_(self.node_identity.weight, std=1.0)
 
-    def forward(self, adjacency: torch.Tensor, node_features: torch.Tensor,
-               node_mask: torch.Tensor) -> torch.Tensor:
+    def _encode_sequence(self, adjacency, node_features, node_mask):
         b, l, n, f = node_features.shape
         flat_adj = adjacency.reshape(b * l, n, n)
         flat_feat = node_features.reshape(b * l, n, f)
         flat_mask = node_mask.reshape(b * l, n)
-        graph_embeddings = self.encoder(flat_feat, flat_adj, flat_mask).reshape(b, l, -1)
-        _, h_n = self.gru(graph_embeddings)
-        return self.head(h_n.squeeze(0)).squeeze(-1)
+        pooled, node_states = self.encoder(flat_feat, flat_adj, flat_mask, return_node_states=True)
+        pooled_seq = pooled.reshape(b, l, -1)
+        node_seq = node_states.reshape(b, l, n, -1)
+        return pooled_seq, node_seq
 
-    def node_embeddings(self, adjacency: torch.Tensor, node_features: torch.Tensor,
-                        node_mask: torch.Tensor) -> torch.Tensor:
+    def _predict_node_states(self, node_seq: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
+        # Temporal node representation: each node's history is propagated independently.
+        # Dead nodes are masked at every step, so node birth/death does not leak stale hidden
+        # states into a later forecast.
+        b, l, n, d = node_seq.shape
+        h = torch.zeros(1, b * n, d, device=node_seq.device, dtype=node_seq.dtype)
+        for tau in range(l):
+            x_tau = node_seq[:, tau].reshape(b * n, 1, d)
+            _, h = self.node_gru(x_tau, h)
+            alive_tau = node_mask[:, tau].reshape(b * n).view(1, b * n, 1)
+            h = h * alive_tau
+        return h.squeeze(0).reshape(b, n, d)
+
+    @staticmethod
+    def _edge_history_features(history: torch.Tensor, eps: float = 1e-3) -> torch.Tensor:
         """
-        Per-node hidden states from the GraphEncoder's LAST layer, for the LAST snapshot in
-        each window (i.e. the most recent state -- consistent with predicting the label at
-        t+L using information up to and including t+L-1). Used to reconstruct a candidate
-        information-flow graph G^C under a given (stochastic, if dropout is active) forward
-        pass -- see reconstruct_candidate_graph.
-        Shape: (batch, n_nodes, gnn_hidden_dim).
+        Edge-level inputs from the observed graphs G_{t-L+1..t} of the window (b, L, n, n):
+          log weight of the edge now, its last one-step change, and its gap to the window average
+          (all in logs). Only graphs up to t are used.
         """
-        last_adj, last_feat, last_mask = adjacency[:, -1], node_features[:, -1], node_mask[:, -1]
-        _, node_states = self.encoder(last_feat, last_adj, last_mask, return_node_states=True)
-        return node_states
+        log_now = torch.log(history[:, -1] + eps)
+        log_prev = torch.log(history[:, -2] + eps) if history.size(1) > 1 else log_now
+        log_mean = torch.log(history.mean(dim=1) + eps)
+        return torch.stack([log_now, log_now - log_prev, log_now - log_mean], dim=-1)
+
+    def encode(self, adjacency: torch.Tensor, node_features: torch.Tensor, node_mask: torch.Tensor):
+        """Return (sequence embedding h_n: (b, gru_hidden), predicted node states: (b, n, d))."""
+        pooled_seq, node_seq = self._encode_sequence(adjacency, node_features, node_mask)
+        _, h_n = self.gru(pooled_seq)
+        return h_n.squeeze(0), self._predict_node_states(node_seq, node_mask)
+
+    def forward(self, adjacency: torch.Tensor, node_features: torch.Tensor,
+                node_mask: torch.Tensor, return_graph_forecast: bool = False,
+                prev_graph: Optional[torch.Tensor] = None):
+        pooled_seq, node_seq = self._encode_sequence(adjacency, node_features, node_mask)
+        _, h_n = self.gru(pooled_seq)
+        logits = self.head(h_n.squeeze(0)).squeeze(-1)
+        if not return_graph_forecast:
+            return logits
+        predicted_node_states = self._predict_node_states(node_seq, node_mask)
+        predicted_node_states = (predicted_node_states + self.node_identity.weight.unsqueeze(0)) \
+            * node_mask[:, -1].unsqueeze(-1)
+        if self.graph_forecast_mode == 'residual':
+            if prev_graph is None:
+                raise ValueError("graph_forecast_mode='residual' needs prev_graph (the observed TE graphs of "
+                                 "the window, (b, L, n, n), or at least the last one, (b, n, n)).")
+            history = prev_graph if prev_graph.dim() == 4 else prev_graph.unsqueeze(1)
+            graph_forecast = self.graph_decoder(predicted_node_states, node_mask[:, -1], prior=history[:, -1],
+                                                pair_features=self._edge_history_features(history))
+        else:
+            graph_forecast = self.graph_decoder(predicted_node_states, node_mask[:, -1])
+        return logits, graph_forecast
+
+    def forecast_graph(self, adjacency: torch.Tensor, node_features: torch.Tensor,
+                       node_mask: torch.Tensor, prev_graph: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Return the forecast G_hat_{t+1} for the one-step-ahead target."""
+        _, graph_forecast = self.forward(adjacency, node_features, node_mask, return_graph_forecast=True,
+                                         prev_graph=prev_graph)
+        return graph_forecast
 
     def set_dropout_p(self, p: float) -> None:
-        """Overrides the dropout rate on all Dropout submodules in-place -- used for MC
-        dropout inference at a different rate than training, without a separate model
-        instance. NOTE: this was being called by predict_mc_dropout but was never actually
-        defined anywhere in this file -- calling predict_mc_dropout with mc_dropout_p set
-        to anything other than None would have raised AttributeError."""
         for m in self.modules():
             if isinstance(m, nn.Dropout):
                 m.p = p
 
 
-def chronological_split(n_samples: int, val_frac: float = 0.2, test_frac: float = 0.0):
+class DirectedTEDecoder(nn.Module):
+    """Decode predicted node states into a directed, non-negative, row-normalized TE graph.
+
+    Without `prior`: softplus scores, row-normalised (dense; every alive off-diagonal entry > 0).
+    With `prior` (residual mode): masked row-softmax of log(prior + prior_eps) + raw scores, so
+    the output equals the smoothed prior when the scores are zero.
+    `pair_features` (b, n, n, F): optional edge-level inputs appended to the node-pair inputs.
+    """
+    def __init__(self, embedding_dim: int, hidden_dim: int = 64, dropout: float = 0.1,
+                 zero_init: bool = False, prior_eps: float = 1e-3, n_pair_features: int = 0):
+        super().__init__()
+        self.prior_eps = prior_eps
+        self.n_pair_features = n_pair_features
+        self.net = nn.Sequential(
+            nn.Linear(3 * embedding_dim + n_pair_features, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+        if zero_init:
+            nn.init.zeros_(self.net[-1].weight)
+            nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, node_states: torch.Tensor, node_mask: torch.Tensor,
+                prior: Optional[torch.Tensor] = None,
+                pair_features: Optional[torch.Tensor] = None) -> torch.Tensor:
+        zi = node_states.unsqueeze(2)
+        zj = node_states.unsqueeze(1)
+        parts = [zi.expand(-1, -1, zj.size(2), -1), zj.expand(-1, zi.size(1), -1, -1), zi * zj]
+        if self.n_pair_features:
+            if pair_features is None:
+                raise ValueError("this decoder was built with pair features; pass `pair_features`.")
+            parts.append(pair_features)
+        pair = torch.cat(parts, dim=-1)
+        raw = self.net(pair).squeeze(-1)
+        alive = node_mask > 0
+        n = raw.size(-1)
+        eye = torch.eye(n, device=raw.device, dtype=torch.bool).unsqueeze(0)
+        pair_mask = alive.unsqueeze(1) & alive.unsqueeze(2) & ~eye
+        if prior is None:
+            scores = F.softplus(raw) * pair_mask.float()
+            row_sums = scores.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            return scores / row_sums
+        logits = torch.log(prior + self.prior_eps) + raw
+        logits = logits.masked_fill(~pair_mask, float('-inf'))
+        has_any = pair_mask.any(dim=-1, keepdim=True)
+        probs = torch.softmax(logits.masked_fill(~has_any, 0.0), dim=-1)
+        return probs * pair_mask.float()
+
+def _row_normalize_te(te_matrix: np.ndarray, node_mask: np.ndarray) -> np.ndarray:
+    """Return the same directed weighted object used by graph_entropy: row-normalized TE."""
+    te = np.asarray(te_matrix, dtype=float).copy()
+    alive = np.asarray(node_mask) > 0
+    te[~alive, :] = 0.0
+    te[:, ~alive] = 0.0
+    np.fill_diagonal(te, 0.0)
+    row_sums = te.sum(axis=1, keepdims=True)
+    out = np.zeros_like(te)
+    valid = row_sums[:, 0] > 0
+    out[valid] = te[valid] / row_sums[valid]
+    return out
+
+
+def chronological_split(n_samples: int, val_frac: float = 0.2, test_frac: float = 0.0, embargo: int = 0):
+    """
+    Chronological train / val / test split with an optional purge gap (`embargo`).
+
+    The boundaries are placed exactly as before (so the calendar ranges don't move), but the
+    first `embargo` samples of the val and test blocks are dropped. Without this gap the last
+    training samples and the first validation samples are built from almost identical
+    overlapping input windows. NetworkModel.train() sets embargo = L + label_horizon_steps by
+    default (one full input window plus the label horizon).
+    """
+    embargo = max(0, int(embargo))
     n_test = int(n_samples * test_frac)
     n_val = int(n_samples * val_frac)
     n_train = n_samples - n_val - n_test
-    return list(range(0, n_train)), list(range(n_train, n_train + n_val)), list(range(n_train + n_val, n_samples))
+    train = list(range(0, n_train))
+    val = list(range(min(n_train + embargo, n_train + n_val), n_train + n_val))
+    test = list(range(min(n_train + n_val + embargo, n_samples), n_samples))
+    return train, val, test
 
 
-def find_best_threshold(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+def walk_forward_split(n_samples: int, fold: int, n_folds: int, val_frac: float = 0.2, oos_frac: float = 0.5,
+                       embargo: int = 0):
+    """
+    Expanding-window (walk-forward) split number `fold` of `n_folds` (0-based).
+
+    The last `oos_frac` of the samples is cut into `n_folds` consecutive test blocks. For fold k the
+    model is tested on block k, validated on the int(n_samples * val_frac) samples just before it and
+    trained on EVERYTHING before the validation block, so the training block grows from fold to fold
+    and nothing after a test block is ever used for it. The first `embargo` samples of each validation
+    and test block are dropped (purge gap), exactly as in chronological_split. Pooled over the folds,
+    the test blocks cover the last `oos_frac` of the sample (minus the purge gaps) without overlap.
+    """
+    if not 0 <= fold < n_folds:
+        raise ValueError(f"fold must be in 0..{n_folds - 1} (got {fold})")
+    embargo = max(0, int(embargo))
+    oos_start = n_samples - int(n_samples * oos_frac)
+    edges = np.linspace(oos_start, n_samples, n_folds + 1).round().astype(int)
+    test_start, test_end = int(edges[fold]), int(edges[fold + 1])
+    val_start = test_start - int(n_samples * val_frac)
+    if val_start <= 0:
+        raise ValueError(f"walk-forward fold {fold}: no training samples (val_frac={val_frac} + oos_frac={oos_frac} "
+                         f"leave nothing before the first validation block). Lower one of them.")
+    train = list(range(0, val_start))
+    val = list(range(min(val_start + embargo, test_start), test_start))
+    test = list(range(min(test_start + embargo, test_end), test_end))
+    return train, val, test
+
+
+def find_best_threshold(y_true: np.ndarray, y_prob: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
     if y_true.sum() == 0:
         return 0.5
     candidates = np.linspace(0.05, 0.95, 19)
     best_c, best_f1 = 0.5, -1.0
     for c in candidates:
         preds = (y_prob >= c).astype(int)
-        f1 = f1_score(y_true, preds, zero_division=0)
+        f1 = f1_score(y_true, preds, zero_division=0, sample_weight=sample_weight)
         if f1 > best_f1:
             best_f1, best_c = f1, c
     return float(best_c)
 
 
-def evaluate(model: nn.Module, loader, device, threshold: Optional[float] = None):
+def evaluate(model: nn.Module, loader, device, threshold: Optional[float] = None,
+            sample_weight: Optional[np.ndarray] = None):
+    """
+    sample_weight is optional and, if given, must align 1:1 with the loader's underlying subset
+    order (shuffle=False). The pipeline no longer passes one: labels are per-step (intraday),
+    so every window carries its own label and no reweighting is needed.
+    """
     model.eval()
     all_probs, all_targets = [], []
     with torch.no_grad():
@@ -419,12 +711,20 @@ def evaluate(model: nn.Module, loader, device, threshold: Optional[float] = None
             all_targets.append(targets.numpy())
     y_prob = np.concatenate(all_probs)
     y_true = np.concatenate(all_targets)
+    if sample_weight is not None:
+        assert len(sample_weight) == len(y_true), \
+            f"sample_weight length {len(sample_weight)} != loader length {len(y_true)}"
     if threshold is None:
-        threshold = find_best_threshold(y_true, y_prob)
+        threshold = find_best_threshold(y_true, y_prob, sample_weight=sample_weight)
     y_pred = (y_prob >= threshold).astype(int)
-    return {'threshold': threshold, 'precision': precision_score(y_true, y_pred, zero_division=0),
-            'recall': recall_score(y_true, y_pred, zero_division=0), 'f1': f1_score(y_true, y_pred, zero_division=0),
-            'auc': roc_auc_score(y_true, y_prob) if len(np.unique(y_true)) > 1 else float('nan'),
+    p = np.clip(y_prob, 1e-7, 1 - 1e-7)
+    bce = float(np.average(-(y_true * np.log(p) + (1 - y_true) * np.log(1 - p)), weights=sample_weight))
+    return {'threshold': threshold, 'bce': bce,
+            'precision': precision_score(y_true, y_pred, zero_division=0, sample_weight=sample_weight),
+            'recall': recall_score(y_true, y_pred, zero_division=0, sample_weight=sample_weight),
+            'f1': f1_score(y_true, y_pred, zero_division=0, sample_weight=sample_weight),
+            'auc': roc_auc_score(y_true, y_prob, sample_weight=sample_weight)
+                  if len(np.unique(y_true)) > 1 else float('nan'),
             'n_positive': int(y_true.sum()), 'n_total': len(y_true)}, y_prob, y_true
 
 
@@ -434,6 +734,57 @@ def resolve_device() -> str:
     if torch.backends.mps.is_available():
         return 'mps'
     return 'cpu'
+
+
+def _subset_indices(loader) -> List[int]:
+    """Dataset indices a (shuffle=False) loader iterates over, in order."""
+    ds = loader.dataset
+    if isinstance(ds, torch.utils.data.Subset):
+        return list(ds.indices)
+    return list(range(len(ds)))
+
+
+def _row_kl(target: np.ndarray, pred: np.ndarray, valid_rows: np.ndarray, eps: float = 1e-6) -> float:
+    """Mean over valid rows of KL(target_row || smoothed pred_row)."""
+    if not valid_rows.any():
+        return float('nan')
+    t = target[valid_rows]
+    q = pred[valid_rows] + eps
+    q = q / q.sum(axis=1, keepdims=True)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        terms = np.where(t > 0, t * (np.log(t) - np.log(q)), 0.0)
+    return float(terms.sum(axis=1).mean())
+
+
+def _row_tv(target: np.ndarray, pred: np.ndarray, valid_rows: np.ndarray) -> float:
+    """Mean over valid rows of total-variation distance 0.5 * sum |p - q| (in [0, 1])."""
+    if not valid_rows.any():
+        return float('nan')
+    return float(0.5 * np.abs(target[valid_rows] - pred[valid_rows]).sum(axis=1).mean())
+
+
+def _cosine_graph(node_states: np.ndarray, node_mask: np.ndarray) -> np.ndarray:
+    """Unsupervised 'embedding graph': positive part of cosine similarity between alive nodes."""
+    alive = node_mask > 0
+    z = node_states / np.clip(np.linalg.norm(node_states, axis=1, keepdims=True), 1e-12, None)
+    sim = np.clip(z @ z.T, 0.0, None)
+    sim[~alive, :] = 0.0
+    sim[:, ~alive] = 0.0
+    np.fill_diagonal(sim, 0.0)
+    return sim
+
+
+def _graph_history(dataset: TemporalGraphDataset, batch_indices: Sequence[int]) -> torch.Tensor:
+    """Observed TE graphs of each window, (b, L, n, n): snapshots i .. i + L - 1. The last one is the
+    persistence forecast; the forecast head uses all of them (see TGNN._edge_history_features)."""
+    return torch.stack([torch.stack([dataset.snapshots[i + k].te_graph for k in range(dataset.L)])
+                        for i in batch_indices])
+
+
+def _prev_graphs(dataset: TemporalGraphDataset, batch_indices: Sequence[int]) -> torch.Tensor:
+    """TE graph of the last input snapshot (i + L - 1) for each sample index -- the persistence
+    forecast and the prior used by graph_forecast_mode='residual'."""
+    return torch.stack([dataset.snapshots[i + dataset.L - 1].te_graph for i in batch_indices])
 
 
 class NetworkModel:
@@ -446,18 +797,45 @@ class NetworkModel:
         self.tgnn_dataset: Optional[TemporalGraphDataset] = None
         self.tgnn_val_metrics: Optional[dict] = None
         self.tgnn_test_metrics: Optional[dict] = None
+        self.tgnn_train_loader = None
+        self.tgnn_val_loader = None
+        self.tgnn_test_loader = None
+        self.tgnn_train_indices = None
+        self.tgnn_val_indices = None
+        self.tgnn_test_indices = None
+        self.tgnn_train_sample_weight = None
+        self.tgnn_val_sample_weight = None
+        self.tgnn_test_sample_weight = None
+        self.tgnn_embargo = 0
+        self.tgnn_label_horizon_steps = 1
+        self.entropy_top_k: Optional[int] = None
+        self.entropy_norm: str = 'support'
+        # which graph the PreCrash statistic takes the entropy of: 'forecast' = the model's G_hat_{t+1};
+        # 'observed' = G_t, the graph observed at t (built from bars strictly before t)
+        self.statistic_source: str = 'forecast'
+        self.graph_settings: dict = {}
+        self._feature_scale: Optional[Tuple[float, float]] = None
+        self.tgnn_history: List[dict] = []
+        self._dataset_timestamps = []
+        self._crash_labels: Optional[pd.Series] = None
+        self._H_normal_ref: Optional[float] = None
+        self._H_normal_ref_values: Optional[np.ndarray] = None
+        self._embedding_centroid: Optional[np.ndarray] = None
+        self._dataset_parts = None      # (key, TE / partial-correlation snapshots) reused across train() calls
 
+    def _entropy(self, graph: np.ndarray) -> float:
+        """Graph entropy under this model's definition (see `entropy_top_k` in train())."""
+        return graph_entropy(graph, top_k=self.entropy_top_k, normalise=self.entropy_norm)
+
+    # ------------------------------------------------------------------------------------
+    # Feature construction
+    # ------------------------------------------------------------------------------------
     def _train_glasso_per_timestamp(self, rolling_network_table_corr: pd.DataFrame,
-                                    # training_end_date: str,
-                                    test_frac: float, cpu_count: int = 1) -> None:
+                                    cpu_count: int = 1) -> None:
+        # Each GLASSO window only looks backward (rolling(..., closed='left')), so fitting
+        # windows for every timestamp does not leak; chronological separation happens once,
+        # in train(), via chronological_split() with a purge gap.
         training_date_range = rolling_network_table_corr.index.get_level_values(0).unique()
-        training_end_ts = pd.Timestamp(training_date_range[round((1-test_frac) * len(training_date_range))])
-        #pd.Timestamp(training_end_date)
-        if training_date_range.tz is not None:
-            training_end_ts = (training_end_ts.tz_localize(training_date_range.tz)
-                              if training_end_ts.tz is None
-                              else training_end_ts.tz_convert(training_date_range.tz))
-        training_date_range = training_date_range[training_date_range < training_end_ts]
         with tqdm_joblib(tqdm(desc='GLASSO training windows', total=len(training_date_range))):
             results = Parallel(n_jobs=cpu_count, backend='loky')(
                 delayed(training_glasso)(
@@ -476,26 +854,153 @@ class NetworkModel:
 
     @staticmethod
     def _te_matrix_for_timestamp(network_table: pd.DataFrame, timestamp: pd.Timestamp,
-                                 lag: int = 1,
-                                 lookback: pd.Timedelta = pd.Timedelta(days=1)) -> Tuple[np.ndarray, List[str]]:
-        day_slice = network_table.loc[(network_table.index < timestamp) &
-                                      (network_table.index >= timestamp - lookback), :]
-        alive_cols = day_slice.columns[day_slice.notna().all(axis=0)]
-        te_df = transfer_entropy_matrix(day_slice.loc[:, alive_cols], lag=lag)
+                                 lag: int = 1, lookback_periods: int = 240,
+                                 n_bins: int = 5, n_surrogates: int = 0) -> Tuple[np.ndarray, List[str]]:
+        """
+        TE over the `lookback_periods` ROWS of network_table strictly before `timestamp`
+        (same window length and same closed-left convention as the GLASSO features).
+        """
+        pos = network_table.index.searchsorted(timestamp, side='left')
+        start = max(0, pos - lookback_periods)
+        window_slice = network_table.iloc[start:pos]
+        if len(window_slice) <= lag:
+            raise ValueError(f"only {len(window_slice)} rows before {timestamp} (need > lag={lag})")
+        alive_cols = window_slice.columns[window_slice.notna().all(axis=0)]
+        if len(alive_cols) < 2:
+            raise ValueError(f"fewer than 2 fully-observed columns in the TE window ending {timestamp}")
+        te_df = transfer_entropy_matrix(window_slice.loc[:, alive_cols], lag=lag, n_bins=n_bins,
+                                        n_surrogates=n_surrogates)
         return te_df.to_numpy(dtype=float), list(te_df.index)
 
+    # ------------------------------------------------------------------------------------
+    # Training
+    # ------------------------------------------------------------------------------------
     def train(self, network_table: pd.DataFrame, crash_labels: pd.Series, intraday_period: int,
               L: int = 10, top_k_edges_per_node: int = 3, te_lag: int = 1, cpu_count: int = 1,
               val_frac: float = 0.2, test_frac: float = 0.15, batch_size: int = 32,
               n_epochs: int = 100, lr: float = 3e-3, weight_decay: float = 1e-4,
-              patience: int = 20, seed: int = 42, verbose: bool = True) -> None:
-        rolling_network_table_corr = network_table.rolling(window=L * intraday_period, closed='left').corr().dropna()
+              patience: int = 20, seed: int = 42, graph_forecast_weight: float = 1.0,
+              graph_forecast_warmup_epochs: int = 10, label_horizon_steps: int = 1,
+              embargo: Optional[int] = None, graph_loss_type: str = 'kl',
+              graph_forecast_mode: str = 'residual', shuffle_train: bool = True,
+              glasso_cache_path: Optional[str] = None, entropy_top_k: Optional[int] = None,
+              standardize_features: bool = True, selection_metric: str = 'graph',
+              split=None, window_bars: Optional[int] = None, graph_freq: Optional[str] = None,
+              te_surrogates: int = 0, verbose: bool = True) -> None:
+        """
+        One-step-ahead task. A window's inputs are the L graphs G_{t-L+1}, ..., G_t; the model
+        forecasts G_hat_{t+1} and the label is the crash flag C_{t+1} of the next step.
+
+        crash_labels: INTRADAY 0/1 series on the same time grid as `network_table` (one flag
+        per bar). The label of a window is the flag stamped at its target snapshot's timestamp
+        (the step after its last input), shifted `label_horizon_steps - 1` bars further ahead.
+        A daily series is rejected: it cannot define a one-step label.
+        intraday_period: number of bars per day; only sets the feature lookback
+        (L * intraday_period rows for the correlation / TE windows).
+        label_horizon_steps: label horizon in steps (default 1 = the next bar). The graph
+        forecast target is always the next step, so keep this at 1 for the PreCrash statistic.
+        embargo: purge gap (in samples) dropped at the start of the val and test blocks. None ->
+        L + label_horizon_steps, i.e. one full input window plus the label horizon, so no
+        val/test sample shares an input snapshot with the preceding block.
+        graph_loss_type: 'kl' (default; KL(target || forecast) per row of the row-stochastic
+        TE graph) or 'mse' (previous behaviour).
+        graph_forecast_mode: 'residual' (default) or 'direct' -- see TGNN.
+        glasso_cache_path: file in which the GLASSO fits (the slow step) are saved as soon as they
+        finish and from which they are reloaded on the next run, provided the data are the same
+        (same timestamps, columns and lookback). A failure later in the pipeline then no longer
+        costs the GLASSO time. None disables it.
+        entropy_top_k: keep only each node's top-k outgoing edges when computing graph entropy
+        (statistic, benchmark, diagnostics and ablations alike); None = all edges.
+        standardize_features: z-score the node features with the mean / std of the TRAINING block
+        (partial correlations are small numbers, so without this the layer biases dominate and all
+        nodes get near-identical embeddings).
+        selection_metric: what picks the epoch that is kept and drives early stopping. 'graph'
+        (default) = lowest validation graph-forecast loss, because the PreCrash statistic is built
+        on the forecast; 'auc' = highest validation AUC of the classification head (previous
+        behaviour).
+        window_bars: number of rows of `network_table` each graph (correlations and transfer entropy)
+        is estimated on. None = L * intraday_period (the previous behaviour, which ties the estimation
+        window to the sequence length). Set it to estimate graphs on a SHORT window of FINE bars.
+        graph_freq: spacing of the graphs (e.g. '1h') when `network_table` is on a finer grid (e.g.
+        5-minute bars): one graph is built at every timestamp on that grid, from the `window_bars`
+        fine bars strictly before it. `crash_labels` must then be on the graph grid, and a "step"
+        everywhere in the pipeline (L, horizons, purge gap, benchmark window) is one graph.
+        None = one graph per row of `network_table`.
+        te_surrogates: > 0 builds the graphs from effective transfer entropy with a noise floor (see
+        transfer_entropy_matrix_numpy): edges not distinguishable from shuffled data are removed.
+        Graph entropy is then normalised by log(n - 1) (graph_entropy(normalise='size')).
+        split: optional callable (n_samples, embargo) -> (train_idx, val_idx, test_idx) that replaces
+        the single chronological split (val_frac / test_frac are then ignored); used for walk-forward
+        evaluation, see walk_forward_split. The blocks must be in time order: train, val, test.
+        Calling train() again on the same data (another fold) reuses the GLASSO fits and the
+        transfer-entropy graphs; only the model is refitted.
+        shuffle_train: draw the training batches in a fresh random order every epoch (default).
+        Only the ORDER in which windows are shown to the optimiser changes: each window is still
+        L consecutive graphs in time order, the model carries no state between windows, and the
+        train / val / test split stays chronological. Without it every batch is a run of
+        consecutive hours -- almost always a single class -- and the model chases the most
+        recent stretch of the training block instead of fitting all of it. The stored loaders
+        (tgnn_train_loader / val / test) are never shuffled; everything downstream relies on
+        their time order.
+        """
+        if label_horizon_steps < 1:
+            raise ValueError("label_horizon_steps must be >= 1 (a 0-step horizon is contemporaneous and leaks).")
+        if selection_metric not in ('graph', 'auc'):
+            raise ValueError(f"selection_metric must be 'graph' or 'auc' (got {selection_metric!r})")
+        self.entropy_top_k = int(entropy_top_k) if entropy_top_k else None
+        te_surrogates = int(te_surrogates or 0)
+        self.entropy_norm = 'size' if te_surrogates > 0 else 'support'
+        window_bars = int(window_bars) if window_bars else int(L * intraday_period)
+        self.graph_settings = {'window_bars': window_bars, 'graph_freq': graph_freq, 'te_surrogates': te_surrogates,
+                               'entropy_norm': self.entropy_norm}
+        if graph_loss_type not in ('kl', 'mse'):
+            raise ValueError(f"graph_loss_type must be 'kl' or 'mse' (got {graph_loss_type!r})")
+        rolling_network_table_corr = network_table.rolling(window=window_bars, closed='left').corr().dropna()
+        if graph_freq is not None:
+            # keep the timestamps on the graph grid only (e.g. every full hour of a 5-minute table)
+            level0 = rolling_network_table_corr.index.get_level_values(0)
+            on_grid = level0 == level0.floor(pd.to_timedelta(graph_freq))
+            rolling_network_table_corr = rolling_network_table_corr.loc[on_grid]
+        glasso_ts = rolling_network_table_corr.index.get_level_values(0).unique()
+        if verbose:
+            print(f"[NetworkModel.train] {len(glasso_ts)} graphs"
+                  f"{'' if graph_freq is None else ' (one per ' + str(graph_freq) + ')'}, each estimated on the "
+                  f"{window_bars} bars before it"
+                  + (f"; transfer entropy keeps edges above the noise floor of {te_surrogates} shuffles"
+                     if te_surrogates else ""))
+        cache_key = {'n_timestamps': int(len(glasso_ts)),
+                     'first': str(glasso_ts[0]) if len(glasso_ts) else None,
+                     'last': str(glasso_ts[-1]) if len(glasso_ts) else None,
+                     'columns': [str(c) for c in network_table.columns], 'lookback_rows': int(window_bars)}
+        if not self._fitted_windows and glasso_cache_path and os.path.exists(glasso_cache_path):
+            with open(glasso_cache_path, 'rb') as fh:
+                cached = pickle.load(fh)
+            if cached.get('key') == cache_key:
+                self._fitted_windows = {ts: types.SimpleNamespace(user_attrs=attrs)
+                                        for ts, attrs in cached['fits'].items()}
+                if verbose:
+                    print(f"[NetworkModel.train] loaded {len(self._fitted_windows)} GLASSO fits from "
+                          f"{glasso_cache_path} (same timestamps, columns and lookback) -- skipping the GLASSO step.")
+            elif verbose:
+                print(f"[NetworkModel.train] GLASSO cache {glasso_cache_path} was built on different data "
+                      f"(timestamps, columns or lookback differ) -- refitting.")
         if not self._fitted_windows:
             if verbose:
                 print("[NetworkModel.train] _fitted_windows is empty -- running "
                       "_train_glasso_per_timestamp first.")
             self._train_glasso_per_timestamp(rolling_network_table_corr=rolling_network_table_corr,
-                                             cpu_count=cpu_count, test_frac=test_frac)
+                                             cpu_count=cpu_count)
+            if glasso_cache_path and self._fitted_windows:
+                os.makedirs(os.path.dirname(os.path.abspath(glasso_cache_path)), exist_ok=True)
+                with open(glasso_cache_path, 'wb') as fh:
+                    pickle.dump({'key': cache_key,
+                                 'fits': {ts: {'node_ids': list(study.user_attrs['node_ids']),
+                                               'partial_corr': study.user_attrs['partial_corr']}
+                                          for ts, study in self._fitted_windows.items()}}, fh)
+                if verbose:
+                    print(f"[NetworkModel.train] saved {len(self._fitted_windows)} GLASSO fits to {glasso_cache_path}")
+        if not self._fitted_windows:
+            raise RuntimeError("No GLASSO window produced a usable fit -- nothing to train on.")
         sample_ts = next(iter(self._fitted_windows.keys()))
         if sample_ts.tz is not None:
             if crash_labels.index.tz is None:
@@ -505,94 +1010,229 @@ class NetworkModel:
         elif crash_labels.index.tz is not None:
             crash_labels = crash_labels.tz_localize(None)
 
+        crash_labels = crash_labels.sort_index()
+        if not crash_labels.index.is_unique:
+            raise ValueError("crash_labels has duplicate timestamps.")
+        fitted_ts = pd.DatetimeIndex(sorted(self._fitted_windows.keys()))
+        label_pos = crash_labels.index.get_indexer(fitted_ts)
+        matched = float((label_pos >= 0).mean())
+        if matched < 0.5:
+            raise ValueError(
+                f"crash_labels must be an INTRADAY series on the same time grid as network_table "
+                f"(one 0/1 flag per bar): only {matched:.0%} of the {len(fitted_ts)} snapshot timestamps "
+                f"have a label ({len(crash_labels)} labels, first index {crash_labels.index[0]}). "
+                f"A daily crash series cannot define a one-step-ahead label.")
+        label_values = crash_labels.to_numpy(dtype=float)
+
         te_matrices, pc_matrices, alive_node_ids, aligned_labels, used_timestamps = [], [], [], [], []
         skipped_no_te, skipped_too_few_nodes, skipped_no_label = 0, 0, 0
+        first_te_error: Optional[Exception] = None
+        parts_key = (int(L), int(window_bars), int(te_surrogates), int(label_horizon_steps), int(te_lag), len(fitted_ts),
+                     str(fitted_ts[0]), str(fitted_ts[-1]), tuple(network_table.shape),
+                     hash(label_values.tobytes()), hash(label_pos.tobytes()))
+        reuse_parts = self._dataset_parts is not None and self._dataset_parts[0] == parts_key
+        if reuse_parts:
+            (te_matrices, pc_matrices, alive_node_ids, aligned_labels, used_timestamps,
+             skipped_no_te, skipped_too_few_nodes, skipped_no_label) = self._dataset_parts[1]
+            if verbose:
+                print("[NetworkModel.train] reusing the transfer-entropy graphs built by the previous train() call")
 
-        for timestamp in sorted(self._fitted_windows.keys()):
+        for timestamp, pos in ([] if reuse_parts else zip(fitted_ts, label_pos)):
             study = self._fitted_windows[timestamp]
             pc_node_ids = study.user_attrs['node_ids']
             pc_matrix = np.array(study.user_attrs['partial_corr'])
+            # Label attached to this snapshot = crash flag stamped at its own timestamp, shifted
+            # (label_horizon_steps - 1) bars ahead. A window's label is that of its TARGET
+            # snapshot (i + L), i.e. label_horizon_steps bars after its last input.
+            # Checked before the (expensive) TE step.
+            label_at = pos + label_horizon_steps - 1
+            if pos < 0 or label_at >= len(label_values) or not np.isfinite(label_values[label_at]):
+                skipped_no_label += 1
+                continue
             try:
                 te_matrix_full, te_node_ids = \
-                    NetworkModel._te_matrix_for_timestamp(network_table, timestamp, lag=te_lag)
-            except Exception:
+                    NetworkModel._te_matrix_for_timestamp(network_table, timestamp, lag=te_lag,
+                                                          lookback_periods=window_bars,
+                                                          n_surrogates=te_surrogates)
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                # Narrow on purpose: a programming error (NameError, TypeError, ...) must crash
+                # loudly instead of being counted as "no TE data" for every timestamp.
                 skipped_no_te += 1
+                first_te_error = first_te_error or exc
                 continue
             common_ids = sorted(set(pc_node_ids) & set(te_node_ids))
             if len(common_ids) < 2:
                 skipped_too_few_nodes += 1
                 continue
-            if timestamp.normalize() not in crash_labels.index:
-                skipped_no_label += 1
-                continue
             pc_idx = [pc_node_ids.index(nid) for nid in common_ids]
             te_idx = [te_node_ids.index(nid) for nid in common_ids]
-            pc_aligned = pc_matrix[np.ix_(pc_idx, pc_idx)]
-            te_aligned = te_matrix_full[np.ix_(te_idx, te_idx)]
-            te_matrices.append(te_aligned)
-            pc_matrices.append(pc_aligned)
+            te_matrices.append(te_matrix_full[np.ix_(te_idx, te_idx)])
+            pc_matrices.append(pc_matrix[np.ix_(pc_idx, pc_idx)])
             alive_node_ids.append(common_ids)
-            aligned_labels.append(float(crash_labels.loc[timestamp.normalize()]))
+            aligned_labels.append(float(label_values[label_at]))
             used_timestamps.append(timestamp)
+        self._dataset_parts = (parts_key, (te_matrices, pc_matrices, alive_node_ids, aligned_labels, used_timestamps,
+                                           skipped_no_te, skipped_too_few_nodes, skipped_no_label))
         if verbose:
             print(f"[NetworkModel.train] built {len(used_timestamps)} usable timesteps "
                   f"(skipped: {skipped_no_te} no TE data, {skipped_too_few_nodes} <2 "
-                  f"common alive nodes, {skipped_no_label} no crash label).")
+                  f"common alive nodes, {skipped_no_label} no label {label_horizon_steps} "
+                  f"step(s) ahead).")
+            if first_te_error is not None:
+                print(f"[NetworkModel.train] first TE failure: {type(first_te_error).__name__}: {first_te_error}")
+        if len(used_timestamps) <= L:
+            raise RuntimeError(f"Only {len(used_timestamps)} usable timesteps (need > L={L}). "
+                               f"First TE error: {first_te_error!r}")
+
         dataset = TemporalGraphDataset(te_matrices, pc_matrices, alive_node_ids, aligned_labels,
                                        L=L, top_k_edges_per_node=top_k_edges_per_node)
         if verbose:
             print(f"[NetworkModel.train] {len(dataset)} samples, "
                   f"{dataset.n_max_nodes} nodes in global vocabulary, L={L}")
-        if verbose:
             print(f"[NetworkModel.train] device: {DEVICE}")
         torch.manual_seed(seed)
         np.random.seed(seed)
+        train_order_rng = np.random.default_rng(seed)
         n_nodes = dataset.n_max_nodes
-        train_idx, val_idx, test_idx = chronological_split(len(dataset), val_frac, test_frac)
+        if embargo is None:
+            embargo = L + label_horizon_steps
+        if split is not None:
+            train_idx, val_idx, test_idx = (list(map(int, block)) for block in split(len(dataset), embargo))
+            if train_idx and val_idx and not (max(train_idx) < min(val_idx)
+                                              and (not test_idx or max(val_idx) < min(test_idx))):
+                raise ValueError("split must return blocks in time order: train before val before test.")
+        else:
+            train_idx, val_idx, test_idx = chronological_split(len(dataset), val_frac, test_frac, embargo=embargo)
         if verbose:
-            print(f"[NetworkModel.train] samples -- train: {len(train_idx)}, val: {len(val_idx)}, test: {len(test_idx)}")
-        train_loader = \
-            torch.utils.data.DataLoader(torch.utils.data.Subset(dataset, train_idx), batch_size=batch_size,
-                                        shuffle=True, collate_fn=collate_graph_sequences)
-        val_loader = \
-            torch.utils.data.DataLoader(torch.utils.data.Subset(dataset, val_idx), batch_size=batch_size, shuffle=False,
-                                        collate_fn=collate_graph_sequences)
-        test_loader = None
-        if len(test_idx) > 0:
-            test_loader = torch.utils.data.DataLoader(
-                torch.utils.data.Subset(dataset, test_idx), batch_size=batch_size, shuffle=False,
-                collate_fn=collate_graph_sequences)
-        model = TGNN(n_nodes=n_nodes, node_feature_dim=n_nodes).to(DEVICE)
+            print(f"[NetworkModel.train] samples -- train: {len(train_idx)}, val: {len(val_idx)}, "
+                  f"test: {len(test_idx)} (purge gap of {embargo} samples before val and test)")
+        if len(train_idx) == 0 or len(val_idx) == 0:
+            raise RuntimeError(
+                f"Empty train or validation split: {len(dataset)} samples give train={len(train_idx)}, "
+                f"val={len(val_idx)}, test={len(test_idx)} after dropping a purge gap of {embargo} samples "
+                f"(val_frac={val_frac}, test_frac={test_frac}). The validation block needs more than {embargo} "
+                f"samples before purging. Samples come from {len(used_timestamps)} usable timesteps out of "
+                f"{len(fitted_ts)} GLASSO fits ({len(glasso_ts)} timestamps had a correlation window); skipped: "
+                f"{skipped_no_label} without a crash flag, {skipped_no_te} without TE data, "
+                f"{skipped_too_few_nodes} with fewer than 2 common nodes. Use more data, or a smaller L.")
+        if standardize_features:
+            # Statistics from the snapshots the TRAINING windows use only (no look-ahead), alive nodes only.
+            last_train_snapshot = train_idx[-1] + L
+            vals = torch.cat([snap.node_features[snap.node_mask > 0].flatten()
+                              for snap in dataset.snapshots[:last_train_snapshot + 1]])
+            f_mean, f_std = float(vals.mean()), float(vals.std())
+            f_std = f_std if f_std > 1e-12 else 1.0
+            for snap in dataset.snapshots:
+                snap.node_features = (snap.node_features - f_mean) / f_std * snap.node_mask.unsqueeze(-1)
+            self._feature_scale = (f_mean, f_std)
+            if verbose:
+                print(f"[NetworkModel.train] node features standardised with training mean={f_mean:.4f}, "
+                      f"std={f_std:.4f}")
+        if verbose and self.entropy_top_k:
+            print(f"[NetworkModel.train] graph entropy uses each node's top {self.entropy_top_k} outgoing edges")
+
+        def make_loader(idx):
+            return torch.utils.data.DataLoader(torch.utils.data.Subset(dataset, idx), batch_size=batch_size,
+                                               shuffle=False, collate_fn=collate_graph_sequences)
+        train_loader, val_loader = make_loader(train_idx), make_loader(val_idx)
+        test_loader = make_loader(test_idx) if len(test_idx) > 0 else None
+
+        model = TGNN(n_nodes=n_nodes, node_feature_dim=n_nodes, graph_forecast_mode=graph_forecast_mode).to(DEVICE)
         train_labels = dataset.labels[train_idx]
-        n_pos, n_neg = train_labels.sum(), len(train_labels) - train_labels.sum()
-        pos_weight = torch.tensor([n_neg / max(n_pos, 1.0)], dtype=torch.float32, device=DEVICE)
+        n_pos = float((train_labels == 1).sum())
+        n_neg = float((train_labels == 0).sum())
+        pos_weight = torch.tensor([n_neg / max(n_pos, 1e-8)], dtype=torch.float32, device=DEVICE)
         if verbose:
-            print(f"[NetworkModel.train] train class balance -- positive: {int(n_pos)}, "
-                  f"negative: {int(n_neg)}, pos_weight: {pos_weight.item():.2f}")
-        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+            print(f"[NetworkModel.train] train class balance -- positive: {n_pos:.0f}, "
+                  f"negative: {n_neg:.0f}, pos_weight: {pos_weight.item():.2f}")
+            print(f"[NetworkModel.train] one-step-ahead graph forecast ({graph_loss_type} loss); "
+                  f"graph_forecast_weight={graph_forecast_weight:.3g} (warmed up linearly over "
+                  f"the first {graph_forecast_warmup_epochs} epochs)")
         optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
-        best_val_f1, best_state, epochs_without_improvement = -1.0, None, 0
+
+        def graph_loss_fn(graph_forecast, target_graph, masks):
+            target_mask = masks[:, -1] > 0
+            valid_rows = (target_graph.sum(dim=-1) > 0) & target_mask
+            if graph_loss_type == 'kl':
+                # Rows are probability vectors, so compare them as distributions.
+                # 0 * log(0) terms vanish because target_graph multiplies the log-ratio.
+                kl_rows = (target_graph * (torch.log(target_graph + 1e-8)
+                                           - torch.log(graph_forecast + 1e-8))).sum(dim=-1)
+                return kl_rows[valid_rows].mean() if valid_rows.any() else kl_rows.sum() * 0.0
+            valid = valid_rows.unsqueeze(-1) & target_mask.unsqueeze(1)
+            graph_diff = (graph_forecast - target_graph) ** 2
+            return graph_diff[valid].mean() if valid.any() else graph_diff.sum() * 0.0
+
+        def validation_graph_losses():
+            """(model, persistence) graph-forecast loss on the validation block."""
+            model.eval()
+            total, total_persist, cursor = 0.0, 0.0, 0
+            with torch.no_grad():
+                for adjacency, features, masks, targets in val_loader:
+                    idx = val_idx[cursor:cursor + targets.size(0)]
+                    cursor += targets.size(0)
+                    target_graph = torch.stack([dataset.snapshots[i + L].te_graph for i in idx]).to(DEVICE)
+                    history = _graph_history(dataset, idx).to(DEVICE)
+                    adjacency, features, masks = adjacency.to(DEVICE), features.to(DEVICE), masks.to(DEVICE)
+                    forecast = model.forecast_graph(adjacency, features, masks, prev_graph=history)
+                    total += graph_loss_fn(forecast, target_graph, masks).item() * len(idx)
+                    total_persist += graph_loss_fn(history[:, -1], target_graph, masks).item() * len(idx)
+            return total / max(len(val_idx), 1), total_persist / max(len(val_idx), 1)
+        # Model selection: lowest validation graph-forecast loss (selection_metric='graph'), or highest
+        # val AUC of the classification head ('auc'; falls back to -BCE if the block has one class).
+        best_score, best_state, epochs_without_improvement = -np.inf, None, 0
+        self.tgnn_history = []
         for epoch in range(1, n_epochs + 1):
             model.train()
-            total_loss = 0.0
-            for adjacency, features, masks, targets in train_loader:
-                adjacency, features, masks, targets = \
-                    adjacency.to(DEVICE), features.to(DEVICE), masks.to(DEVICE), targets.to(DEVICE)
+            warmup_frac = min(1.0, epoch / max(1, graph_forecast_warmup_epochs))
+            current_graph_weight = graph_forecast_weight * warmup_frac
+            total_cls_loss, total_graph_loss = 0.0, 0.0
+            order = train_order_rng.permutation(len(train_idx)) if shuffle_train else np.arange(len(train_idx))
+            for start in range(0, len(order), batch_size):
+                # The sample indices travel with the batch, so the target graph and the previous
+                # graph always belong to the windows in it, whatever the order.
+                batch_indices = [train_idx[j] for j in order[start:start + batch_size]]
+                adjacency, features, masks, targets = collate_graph_sequences([dataset[i] for i in batch_indices])
+                batch_n = targets.size(0)
+                target_graph = torch.stack([dataset.snapshots[i + L].te_graph for i in batch_indices]).to(DEVICE)
+                prev_graph = _graph_history(dataset, batch_indices).to(DEVICE)
+                adjacency, features, masks, targets = (adjacency.to(DEVICE), features.to(DEVICE),
+                                                       masks.to(DEVICE), targets.to(DEVICE))
                 optimizer.zero_grad()
-                logits = model(adjacency, features, masks)
-                loss = criterion(logits, targets)
+                logits, graph_forecast = model(adjacency, features, masks, return_graph_forecast=True,
+                                               prev_graph=prev_graph)
+                cls_loss = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=pos_weight)
+                graph_loss = graph_loss_fn(graph_forecast, target_graph, masks)
+                loss = cls_loss + current_graph_weight * graph_loss
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
-                total_loss += loss.item() * targets.size(0)
-            train_loss = total_loss / max(len(train_idx), 1)
+                total_cls_loss += cls_loss.item() * batch_n
+                total_graph_loss += graph_loss.item() * batch_n
+            train_cls = total_cls_loss / max(len(train_idx), 1)
+            train_graph = total_graph_loss / max(len(train_idx), 1)
             val_metrics, _, _ = evaluate(model, val_loader, DEVICE)
+            val_graph, val_graph_persist = validation_graph_losses()
+            if selection_metric == 'graph':
+                score = -val_graph
+            else:
+                score = val_metrics['auc'] if np.isfinite(val_metrics['auc']) else -val_metrics['bce']
+            self.tgnn_history.append({'epoch': epoch, 'train_cls_loss': train_cls, 'train_graph_loss': train_graph,
+                                      'val_auc': val_metrics['auc'], 'val_bce': val_metrics['bce'],
+                                      'val_graph_loss': val_graph, 'val_graph_loss_persistence': val_graph_persist})
             if verbose and (epoch % 5 == 0 or epoch == 1):
-                print(f"[NetworkModel.train] epoch {epoch: 0d} | train_loss={train_loss: .4f} | "
-                      f"val_f1={val_metrics['f1']: .4f} val_auc={val_metrics['auc']: .3f}")
-            if val_metrics['f1'] > best_val_f1:
-                best_val_f1 = val_metrics['f1']
-                best_state = {k: v.clone() for k, v in model.state_dict().items()}
+                print(f"[NetworkModel.train] epoch {epoch:0d} | cls_loss={train_cls:.4f} "
+                      f"graph_loss={train_graph:.6g} (weight={current_graph_weight:.3g}) | "
+                      f"val_graph_loss={val_graph:.6g} (persistence {val_graph_persist:.6g}) "
+                      f"val_auc={val_metrics['auc']:.3f} val_bce={val_metrics['bce']:.4f}")
+            if epoch < graph_forecast_warmup_epochs:
+                # Don't select (or count patience) before the graph head has trained at full
+                # weight: restoring an epoch-1 state returns an essentially untrained graph
+                # decoder, whose near-uniform forecasts make H(G_hat) -- and T -- constant.
+                continue
+            if score > best_score:
+                best_score = score
+                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
                 epochs_without_improvement = 0
             else:
                 epochs_without_improvement += 1
@@ -624,8 +1264,78 @@ class NetworkModel:
         self.tgnn_train_loader = train_loader
         self.tgnn_val_loader = val_loader
         self.tgnn_test_loader = test_loader
+        self.tgnn_train_sample_weight = self.tgnn_val_sample_weight = self.tgnn_test_sample_weight = None
+        self.tgnn_train_indices = list(train_idx)
+        self.tgnn_val_indices = list(val_idx)
+        self.tgnn_test_indices = list(test_idx)
+        self.tgnn_embargo = int(embargo)
+        self.tgnn_label_horizon_steps = int(label_horizon_steps)
+        self._dataset_timestamps = list(used_timestamps)
+        self._crash_labels = crash_labels.copy()
+        # References depend on the trained model -- invalidate any stale ones.
+        self._H_normal_ref, self._H_normal_ref_values, self._embedding_centroid = None, None, None
         return None
 
+    # ------------------------------------------------------------------------------------
+    # Index helpers
+    # ------------------------------------------------------------------------------------
+    def sample_timestamps(self, loader, which: str = 'last_input') -> List[pd.Timestamp]:
+        """
+        Timestamp of each window in `loader` (shuffle=False), in loader order.
+        which='last_input'  -> ts of the last input snapshot (i + L - 1). Its features use data
+                               strictly before this timestamp, so this is the information cut-off.
+        which='target'      -> ts of snapshot i + L (the graph-forecast target; with
+                               label_horizon_steps=1 the label is the crash flag stamped at it).
+        """
+        if not self._dataset_timestamps:
+            raise RuntimeError("call train() first")
+        L = self.tgnn_dataset.L
+        offset = L - 1 if which == 'last_input' else L
+        return [self._dataset_timestamps[i + offset] for i in _subset_indices(loader)]
+
+    def horizon_targets(self, loader, horizons_steps: Sequence[int] = (1,)) -> Dict[int, dict]:
+        """
+        Forward-looking targets on the INTRADAY label grid, aligned to `loader` order.
+
+        For a window whose last input is step t (target snapshot at t + 1), horizon k gives
+            y_k       = C_{t+k}, the crash flag k bars ahead (k = 1 is the bar stamped at the
+                        target timestamp, i.e. the classification label when
+                        label_horizon_steps = 1)
+            eligible  = C_t == 0  (the last bar before the target was normal)
+        so power at horizon k measures forecasting a crash ONSET k steps ahead from a normal
+        state rather than recognising an ongoing crash. Bars are counted along the label series,
+        so market closures are skipped, not counted. Entries outside the label series are NaN /
+        not eligible.
+        """
+        if self._crash_labels is None:
+            raise RuntimeError("call train() first")
+        values = self._crash_labels.to_numpy(dtype=float)
+        pos = self._crash_labels.index.get_indexer(pd.DatetimeIndex(self.sample_timestamps(loader, which='target')))
+
+        def flag_at(offset: int) -> np.ndarray:
+            at = pos + offset
+            ok = (pos >= 0) & (at >= 0) & (at < len(values))
+            out = np.full(len(pos), np.nan)
+            out[ok] = values[at[ok]]
+            return out
+
+        prev = flag_at(-1)
+        return {int(k): {'y': flag_at(int(k) - 1), 'eligible': (prev == 0) & np.isfinite(flag_at(int(k) - 1))}
+                for k in horizons_steps}
+
+    def realised_entropy(self, loader, which: str = 'last_input') -> np.ndarray:
+        """
+        H of the REALISED TE graph per window of `loader` (shuffle=False).
+        which='last_input' -> H(G_t): the persistence forecast's entropy (known at time t).
+        which='target'     -> H(G_{t+1}): the oracle (not known at time t).
+        """
+        ds = self.tgnn_dataset
+        offset = ds.L - 1 if which == 'last_input' else ds.L
+        return np.array([self._entropy(ds.snapshots[i + offset].te_graph.numpy()) for i in _subset_indices(loader)])
+
+    # ------------------------------------------------------------------------------------
+    # Inference
+    # ------------------------------------------------------------------------------------
     def predict_mc_dropout(self, loader, n_samples: int = 30, mc_dropout_p: Optional[float] = None) -> dict:
         if self.tgnn_model is None:
             raise RuntimeError("No trained model available -- call .train() first.")
@@ -643,93 +1353,259 @@ class NetworkModel:
             results['pred'] = (results['mean_prob'] >= self.tgnn_threshold).astype(int)
         return results
 
-    def fit_precrash_reference_graphs(self, network_table: pd.DataFrame, verbose: bool = True) -> None:
-        """
-        Fits the normal reference graph G^N by averaging the RAW (deterministic,
-        model-independent) transfer-entropy matrix across every TRAINING-set timestamp
-        used to build self.tgnn_dataset. Averaging is coverage-weighted per node-pair
-        (a running sum / running count over the node vocabulary), so a node pair absent
-        from most training windows isn't dragged toward zero just from zero-padding at
-        timestamps where one of the two nodes didn't exist yet.
-
-        Must be called after .train() (uses self.tgnn_dataset's node vocabulary and the
-        same set of timestamps train_loader was built from).
-        """
-        if self.tgnn_dataset is None or self.tgnn_train_loader is None:
-            raise RuntimeError("No trained model/dataset available -- call .train() first.")
-        vocab = self.tgnn_dataset.node_id_to_idx
-        n_max = self.tgnn_dataset.n_max_nodes
-        te_sum = np.zeros((n_max, n_max))
-        te_count = np.zeros((n_max, n_max))
-
-        # self.tgnn_train_loader's underlying Subset indices map back into self.tgnn_dataset;
-        # each dataset sample's window covers snapshots [i : i+L], and we want the TE at the
-        # LAST snapshot of each window (the "current state" the label is predicted from) --
-        # recompute raw TE fresh at those timestamps rather than reusing the dataset's
-        # already-top-k-filtered adjacency (Eq. 1-4 need the raw TE_ij, not a sparsified graph).
-        train_indices = self.tgnn_train_loader.dataset.indices
-        used_timestamps = sorted(self._fitted_windows.keys())
-        n_used = 0
-        for idx in train_indices:
-            ts = used_timestamps[idx + self.tgnn_dataset.L]  # timestamp the window predicts AT
-            te_matrix, te_node_ids = self._te_matrix_for_timestamp(network_table, ts)
-            if te_matrix.size == 0:
-                continue
-            global_idx = np.array([vocab[nid] for nid in te_node_ids if nid in vocab])
-            local_idx = np.array([i for i, nid in enumerate(te_node_ids) if nid in vocab])
-            if len(global_idx) < 2:
-                continue
-            te_sum[np.ix_(global_idx, global_idx)] += te_matrix[np.ix_(local_idx, local_idx)]
-            te_count[np.ix_(global_idx, global_idx)] += 1
-            n_used += 1
-
-        te_count_safe = te_count.copy()
-        te_count_safe[te_count_safe == 0] = 1.0
-        self._te_normal_ref = te_sum / te_count_safe
-        if verbose:
-            print(f"[fit_precrash_reference_graphs] averaged over {n_used} training windows; "
-                  f"H(G^N) = {graph_entropy(self._te_normal_ref):.4f}")
-
-    def compute_precrash_statistic(self, loader, n_samples: int = 30,
-                                   mc_dropout_p: Optional[float] = None) -> dict:
-        """
-        For every window in `loader`, runs n_samples MC-dropout forward passes, reconstructs
-        a candidate graph G^C_m per pass (see reconstruct_candidate_graph), and computes
-        T_m = H(G^N) - H(G^C_m). Returns per-window arrays of shape (n_samples, n_examples):
-        the individual T_m values (for MC-convergence checks) plus the MC-averaged T_n^(M)
-        per window and the true labels.
-        """
-        if not hasattr(self, '_te_normal_ref'):
-            raise RuntimeError("Call fit_precrash_reference_graphs() first.")
+    def _forecast_entropy_passes(self, loader, n_samples: int = 30,
+                                 mc_dropout_p: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """(n_samples, n_windows) array of H(G_hat_{t+1}) under MC dropout, plus labels."""
+        if self.tgnn_model is None:
+            raise RuntimeError("No trained model available -- call .train() first.")
         original_ps = None
         if mc_dropout_p is not None:
             original_ps = [(m, m.p) for m in self.tgnn_model.modules() if isinstance(m, nn.Dropout)]
             self.tgnn_model.set_dropout_p(mc_dropout_p)
         self.tgnn_model.eval()
         enable_dropout(self.tgnn_model)
-
-        H_normal = graph_entropy(self._te_normal_ref)
-        all_T, all_labels = [], None
+        all_H, all_labels = [], None
+        indices = _subset_indices(loader)
         try:
             with torch.no_grad():
                 for _ in range(n_samples):
-                    T_this_pass, labels_this_pass = [], []
+                    H_pass, labels_pass = [], []
+                    cursor = 0
                     for adjacency, features, masks, targets in loader:
+                        prev = _graph_history(self.tgnn_dataset, indices[cursor:cursor + len(targets)]).to(DEVICE)
+                        cursor += len(targets)
                         adjacency, features, masks = adjacency.to(DEVICE), features.to(DEVICE), masks.to(DEVICE)
-                        node_states = self.tgnn_model.node_embeddings(adjacency, features, masks).cpu().numpy()
-                        mask_last = masks[:, -1].cpu().numpy()
-                        for b in range(node_states.shape[0]):
-                            te_candidate = reconstruct_candidate_graph(node_states[b], mask_last[b])
-                            T_this_pass.append(H_normal - graph_entropy(te_candidate))
-                        labels_this_pass.append(targets.numpy())
-                    all_T.append(np.array(T_this_pass))
+                        graph_forecast = self.tgnn_model.forecast_graph(adjacency, features, masks,
+                                                                        prev_graph=prev).cpu().numpy()
+                        H_pass.extend(self._entropy(g) for g in graph_forecast)
+                        labels_pass.append(targets.numpy())
+                    all_H.append(np.asarray(H_pass, dtype=float))
                     if all_labels is None:
-                        all_labels = np.concatenate(labels_this_pass)
+                        all_labels = np.concatenate(labels_pass)
         finally:
             if original_ps is not None:
                 for m, p in original_ps:
                     m.p = p
+            self.tgnn_model.eval()
+        return np.stack(all_H), all_labels
 
-        all_T = np.stack(all_T)  # (n_samples, n_examples)
-        return {'T_per_pass': all_T, 'T_mc_mean': all_T.mean(axis=0), 'T_mc_std': all_T.std(axis=0),
-                'labels': all_labels, 'H_normal': H_normal}
+    def _statistic_entropy_passes(self, loader, n_samples: int = 30, mc_dropout_p: Optional[float] = None,
+                                  source: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        (n_samples, n_windows) entropies the statistic is built on, plus labels. source (default:
+        self.statistic_source): 'forecast' -> H(G_hat_{t+1}) per MC-dropout pass; 'observed' -> H(G_t),
+        the entropy of the last observed graph, which involves no model and is identical in every pass.
+        """
+        source = source or self.statistic_source
+        if source not in ('forecast', 'observed'):
+            raise ValueError(f"statistic_source must be 'forecast' or 'observed' (got {source!r})")
+        if source == 'forecast':
+            return self._forecast_entropy_passes(loader, n_samples=n_samples, mc_dropout_p=mc_dropout_p)
+        H = self.realised_entropy(loader, which='last_input')
+        labels = np.concatenate([targets.numpy() for *_, targets in loader])
+        return np.tile(H, (max(int(n_samples), 1), 1)), labels
+
+    def fit_precrash_reference_graphs(self, network_table: Optional[pd.DataFrame] = None,
+                                      reference_loader=None, n_samples: int = 30,
+                                      mc_dropout_p: Optional[float] = None, verbose: bool = True) -> None:
+        """
+        Fit the normal benchmark H_bar^N = E[H(G_hat_{s+1}) | s normal] used by
+        T_t = H(G_hat_{t+1}) - H_bar^N.
+
+        H_bar^N is the MEAN OF ENTROPIES of the model's own forecasts -- computed exactly like
+        the candidate -- over held-out windows whose label is normal (C_{s+1} = 0; default: the
+        validation loader), so T has mean zero in the normal regime by construction. Previously G^N was the element-wise average of REALISED training
+        graphs and H was taken of that average. That compared a dense forecast against a
+        realised graph and, by concavity of entropy, took the entropy of an average rather than
+        the average entropy, biasing T. Validation windows are used (not training windows)
+        because in-sample forecasts are unrealistically good.
+
+        `network_table` is accepted for backward compatibility and ignored. The average
+        realised normal training graph is still kept as `_te_normal_ref` for diagnostics.
+        """
+        if self.tgnn_dataset is None or self.tgnn_train_indices is None:
+            raise RuntimeError("Call train() before fit_precrash_reference_graphs().")
+        reference_loader = reference_loader or self.tgnn_val_loader
+        H_passes, labels = self._statistic_entropy_passes(reference_loader, n_samples=n_samples,
+                                                          mc_dropout_p=mc_dropout_p)
+        H_mean = H_passes.mean(axis=0)
+        normal = (labels == 0) & np.isfinite(H_mean)
+        if normal.sum() == 0:
+            raise RuntimeError("No normal windows with finite forecast entropy in the reference loader.")
+        self._H_normal_ref_values = H_mean[normal]
+        self._H_normal_ref = float(np.mean(self._H_normal_ref_values))
+
+        # Diagnostic only: average realised normal training target graph.
+        ds = self.tgnn_dataset
+        n_max = ds.n_max_nodes
+        te_sum, te_count, realised_H = np.zeros((n_max, n_max)), np.zeros((n_max, n_max)), []
+        for idx in self.tgnn_train_indices:
+            if ds.labels[idx + ds.L] != 0:
+                continue
+            snap = ds.snapshots[idx + ds.L]
+            te, mask = snap.te_graph.numpy(), snap.node_mask.numpy() > 0
+            pair = np.outer(mask, mask)
+            te_sum[pair] += te[pair]
+            te_count[pair] += 1.0
+            realised_H.append(self._entropy(te))
+        self._te_normal_ref = _row_normalize_te(te_sum / np.where(te_count > 0, te_count, 1.0),
+                                                np.ones(n_max, dtype=np.float32))
+        if verbose:
+            print(f"[fit_precrash_reference_graphs] H^N = mean {self.statistic_source} entropy over {int(normal.sum())} "
+                  f"normal reference windows = {self._H_normal_ref:.4f} "
+                  f"(sd {np.std(self._H_normal_ref_values):.4f}); for comparison, mean realised "
+                  f"normal training entropy = {np.nanmean(realised_H):.4f}, entropy of the averaged "
+                  f"realised graph = {self._entropy(self._te_normal_ref):.4f}")
+
+    def compute_precrash_statistic(self, loader, n_samples: int = 30,
+                                   mc_dropout_p: Optional[float] = None, source: Optional[str] = None) -> dict:
+        """
+        One-step-ahead PreCrash statistic T_t = H(G_hat_{t+1}) - H_bar^N. For each history
+        ending at t the TGNN forecasts G_hat_{t+1}; H(G_hat_{t+1}) is averaged over `n_samples`
+        MC-dropout passes (`T_mc_mean` is the statistic, `T_per_pass` the individual passes).
+
+        This returns the statistic only. The test -- reject H0 (normal regime) when
+        T_t > F_0^{-1}(1 - alpha), F_0 = empirical distribution of T on held-out normal windows
+        -- lives in StatisticalValidation.precrash_test.
+
+        With statistic_source = 'observed' the statistic is T_t = H(G_t) - H_bar^N instead: the entropy
+        of the graph observed at t (estimated on bars strictly before t), still tested against the crash
+        state at t+1. `source` overrides self.statistic_source for this call (used to compare the two).
+        """
+        if self._H_normal_ref is None:
+            raise RuntimeError("Call fit_precrash_reference_graphs() first.")
+        H_passes, labels = self._statistic_entropy_passes(loader, n_samples=n_samples, mc_dropout_p=mc_dropout_p,
+                                                          source=source)
+        all_T = H_passes - self._H_normal_ref
+        T_mc_mean = all_T.mean(axis=0)
+        return {
+            'T_per_pass': all_T,
+            'T_mc_mean': T_mc_mean,
+            'T_mc_std': all_T.std(axis=0),
+            'H_candidate_mc_mean': H_passes.mean(axis=0),
+            'labels': labels,
+            'H_normal': self._H_normal_ref,
+        }
+
+    # ------------------------------------------------------------------------------------
+    # Diagnostics
+    # ------------------------------------------------------------------------------------
+    def graph_forecast_diagnostics(self, loader, verbose: bool = True) -> dict:
+        """
+        Compare the graph-forecast head against two naive baselines on `loader`:
+          persistence  : G_hat_{t+1} = G_t (the last input snapshot's TE graph)
+          climatology  : G_hat_{t+1} = mean training target graph
+        Metrics are averaged over alive rows: total-variation distance (0..1) and
+        KL(target || forecast) with light smoothing. `skill_vs_persistence` = 1 - TV_model /
+        TV_persistence (> 0 means the model beats persistence). Also reports how well each
+        forecast's ENTROPY tracks the realised next-step entropy (Pearson r), which is what the
+        PreCrash statistic actually uses.
+        """
+        ds, model = self.tgnn_dataset, self.tgnn_model
+        L = ds.L
+        clim_sum = np.zeros((ds.n_max_nodes, ds.n_max_nodes))
+        for i in self.tgnn_train_indices:
+            clim_sum += ds.snapshots[i + L].te_graph.numpy()
+        clim = _row_normalize_te(clim_sum, np.ones(ds.n_max_nodes))
+        rows = {k: [] for k in ('tv_model', 'tv_persist', 'tv_clim', 'kl_model', 'kl_persist', 'kl_clim',
+                                'H_target', 'H_model', 'H_persist')}
+        model.eval()
+        indices = _subset_indices(loader)
+        cursor = 0
+        with torch.no_grad():
+            for adjacency, features, masks, _ in loader:
+                prev = _graph_history(ds, indices[cursor:cursor + adjacency.shape[0]]).to(DEVICE)
+                forecast = model.forecast_graph(adjacency.to(DEVICE), features.to(DEVICE),
+                                                masks.to(DEVICE), prev_graph=prev).cpu().numpy()
+                for b in range(forecast.shape[0]):
+                    i = indices[cursor]
+                    cursor += 1
+                    target = ds.snapshots[i + L].te_graph.numpy()
+                    persist = ds.snapshots[i + L - 1].te_graph.numpy()
+                    mask = masks[b, -1].numpy() > 0
+                    valid = (target.sum(axis=1) > 0) & mask
+                    clim_b = _row_normalize_te(clim, mask)
+                    for name, pred in (('model', forecast[b]), ('persist', persist), ('clim', clim_b)):
+                        rows[f'tv_{name}'].append(_row_tv(target, pred, valid))
+                        rows[f'kl_{name}'].append(_row_kl(target, pred, valid))
+                    rows['H_target'].append(self._entropy(target))
+                    rows['H_model'].append(self._entropy(forecast[b]))
+                    rows['H_persist'].append(self._entropy(persist))
+        arr = {k: np.asarray(v, dtype=float) for k, v in rows.items()}
+
+        def corr(a, b):
+            ok = np.isfinite(a) & np.isfinite(b)
+            if ok.sum() < 3 or np.std(a[ok]) == 0 or np.std(b[ok]) == 0:
+                return float('nan')
+            return float(np.corrcoef(a[ok], b[ok])[0, 1])
+
+        out = {k: float(np.nanmean(arr[k])) for k in arr if k.startswith(('tv_', 'kl_'))}
+        out['skill_vs_persistence'] = 1.0 - out['tv_model'] / out['tv_persist'] if out['tv_persist'] > 0 else float('nan')
+        out['skill_vs_climatology'] = 1.0 - out['tv_model'] / out['tv_clim'] if out['tv_clim'] > 0 else float('nan')
+        out['entropy_corr_model'] = corr(arr['H_model'], arr['H_target'])
+        out['entropy_corr_persist'] = corr(arr['H_persist'], arr['H_target'])
+        out['n_windows'] = len(indices)
+        if verbose:
+            print(f"[graph forecast] TV: model={out['tv_model']:.4f} persistence={out['tv_persist']:.4f} "
+                  f"climatology={out['tv_clim']:.4f} | skill vs persistence={out['skill_vs_persistence']:+.3f} "
+                  f"| corr(H_hat, H_true): model={out['entropy_corr_model']:.3f} "
+                  f"persistence={out['entropy_corr_persist']:.3f}")
+        return out
+
+    def fit_embedding_reference(self, reference_loader=None) -> np.ndarray:
+        """Centroid of the sequence embedding h_n over NORMAL windows of `reference_loader`
+        (default: validation loader) -- used for the d(z_t, z_N) ablation row."""
+        reference_loader = reference_loader or self.tgnn_val_loader
+        self.tgnn_model.eval()
+        embs, labels = [], []
+        with torch.no_grad():
+            for adjacency, features, masks, targets in reference_loader:
+                h, _ = self.tgnn_model.encode(adjacency.to(DEVICE), features.to(DEVICE), masks.to(DEVICE))
+                embs.append(h.cpu().numpy())
+                labels.append(targets.numpy())
+        embs, labels = np.concatenate(embs), np.concatenate(labels)
+        if (labels == 0).sum() == 0:
+            raise RuntimeError("No normal windows in the reference loader for the embedding centroid.")
+        self._embedding_centroid = embs[labels == 0].mean(axis=0)
+        return self._embedding_centroid
+
+    def compute_ablation_statistics(self, loader, te_decoder=None, n_samples: int = 30,
+                                    mc_dropout_p: Optional[float] = None) -> dict:
+        """
+        All six ablation-ladder statistics per window of `loader` (shuffle=False):
+          H_true_te      entropy of the REALISED next-step TE graph (oracle; not a forecast)
+          H_predicted_te MC-mean entropy of the TGNN graph forecast G_hat_{t+1}
+          H_embedding    entropy of the unsupervised cosine-similarity graph of predicted node states
+          P_precrash     MC-mean P(crash at the next step) from the classification head
+          d_embedding    ||h_t - centroid of normal reference embeddings||
+          T_precrash     H_predicted_te - H^N
+        `te_decoder` is accepted for backward compatibility and ignored: the TGNN's own
+        graph_decoder IS the trained TE decoder now.
+        """
+        if self._H_normal_ref is None:
+            raise RuntimeError("Call fit_precrash_reference_graphs() first.")
+        if self._embedding_centroid is None:
+            self.fit_embedding_reference()
+        ds = self.tgnn_dataset
+        indices = _subset_indices(loader)
+        pre = self.compute_precrash_statistic(loader, n_samples=n_samples, mc_dropout_p=mc_dropout_p)
+        mc = self.predict_mc_dropout(loader, n_samples=n_samples, mc_dropout_p=mc_dropout_p)
+        H_true = np.array([self._entropy(ds.snapshots[i + ds.L].te_graph.numpy()) for i in indices])
+        H_emb, d_emb = [], []
+        self.tgnn_model.eval()
+        with torch.no_grad():
+            for adjacency, features, masks, _ in loader:
+                h, node_states = self.tgnn_model.encode(adjacency.to(DEVICE), features.to(DEVICE),
+                                                        masks.to(DEVICE))
+                h, node_states = h.cpu().numpy(), node_states.cpu().numpy()
+                last_mask = masks[:, -1].numpy()
+                for b in range(h.shape[0]):
+                    H_emb.append(self._entropy(_cosine_graph(node_states[b], last_mask[b])))
+                    d_emb.append(float(np.linalg.norm(h[b] - self._embedding_centroid)))
+        return {'labels': pre['labels'],
+                'H_true_te': H_true,
+                'H_predicted_te': pre['H_candidate_mc_mean'],
+                'H_embedding': np.asarray(H_emb, dtype=float),
+                'P_precrash': mc['mean_prob'],
+                'd_embedding': np.asarray(d_emb, dtype=float),
+                'T_precrash': pre['T_mc_mean']}
