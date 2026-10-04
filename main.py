@@ -1,5 +1,6 @@
 import argparse
 import functools
+import json
 import os
 import numpy as np
 import pandas as pd
@@ -13,6 +14,7 @@ from NetworkAnalysisTools.StatisticalValidation import run_full_precrash_validat
     assess_size, assess_power
 from NetworkAnalysisTools.IncrementalPredictiveValue import compute_spectral_radius_per_window, \
     compute_network_controls_per_window, run_incremental_value_analysis, _bootstrap_auc_brier_diff, \
+    MODEL_LABELS, INCREMENTS, \
     print_incremental_summary, plot_incremental_value
 from NetworkAnalysisTools.AblationLadder import run_ablation_ladder, print_ablation_summary, plot_ablation_ladder, \
     ROW_NAMES as ABLATION_ROW_NAMES, ROW_LABELS as ABLATION_ROW_LABELS
@@ -221,30 +223,38 @@ def write_precrash_report(results: dict, path: str) -> str:
         controls = next((r['controls'] for r in inc.values() if 'controls' in r), [])
         out += [f"Logistic models fitted on the training and validation blocks, scored on the whole test block. "
                 f"Controls: {', '.join(controls) if controls else 'none'}.", "",
-                "| horizon | AUC rho | AUC T | AUC rho + T | delta AUC (T given rho) | p | "
-                "AUC rho + drawdown | delta AUC (T given rho + drawdown) | p | "
-                "delta AUC (T given rho + all controls) | p | coefficient on T | fitted on (onsets) | "
-                "scored on (onsets) |",
-                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+                "Out-of-sample AUC of the seven models built from the statistic T, the spectral radius rho and the "
+                "market's current drawdown (each alone, every pair, all three):", "",
+                "| horizon | " + " | ".join(MODEL_LABELS.values()) + " | scored on (onsets) |",
+                "|---|" + "---|" * (len(MODEL_LABELS) + 1)]
+        f = lambda x, key, fmt: format(x[key], fmt) if x else 'n/a'
+        ok = {k: r for k, r in inc.items() if 'warning' not in r}
         for k, r in inc.items():
             if 'warning' in r:
-                out.append(f"| t+{k} | {r['warning']} | | | | | | | | | | | | |")
+                out.append(f"| t+{k} | {r['warning']} |" + " |" * len(MODEL_LABELS))
                 continue
-            d, d2 = r['incremental_H_given_rho'], r['incremental_H_given_rho_and_controls']
-            d1 = r.get('incremental_H_given_rho_and_state')
-            auc_state = r['auc'].get('rho_plus_state')
-            f = lambda x, key, fmt: format(x[key], fmt) if x else 'n/a'
-            coef = f"{r['coef_combined']['T']:+.3f}" if r.get('coef_combined') else 'n/a'
-            out.append(f"| t+{k} | {r['auc']['rho']:.3f} | {r['auc']['H']:.3f} | {r['auc']['combined']:.3f} | "
-                       f"{f(d, 'mean_delta_auc', '+.3f')} | {f(d, 'p_value_auc', '.3f')} | "
-                       f"{'n/a' if auc_state is None else format(auc_state, '.3f')} | "
-                       f"{f(d1, 'mean_delta_auc', '+.3f')} | {f(d1, 'p_value_auc', '.3f')} | "
-                       f"{f(d2, 'mean_delta_auc', '+.3f')} | {f(d2, 'p_value_auc', '.3f')} | {coef} | "
-                       f"{r['n_fit']} ({r['n_pos_fit']}) | {r['n_test']} ({r['n_pos_test']}) |")
-        out += ["", "p-values are one-sided paired block-bootstrap p-values for H0: T adds no out-of-sample AUC. "
-                "The coefficient on T is standardised, from the rho + T model; a negative value means T is used in "
-                "the opposite direction to H1. \"rho + drawdown\" uses the market-state controls only; \"all "
-                "controls\" adds density and total edge weight, which are computed from the same graph as T."]
+            out.append(f"| t+{k} | " + " | ".join('n/a' if r['auc'].get(m) is None else f"{r['auc'][m]:.3f}"
+                                                   for m in MODEL_LABELS) + f" | {r['n_test']} ({r['n_pos_test']}) |")
+        out += ["", "Gain in AUC from adding one variable to a model that does not contain it (p-value in brackets). "
+                "The main test of the paper is the first column, T added to rho.", "",
+                "| horizon | " + " | ".join(f"{added} added to {given}" for added, given, _, _ in INCREMENTS) + " |",
+                "|---|" + "---|" * len(INCREMENTS)]
+        for k, r in ok.items():
+            cells = []
+            for added, given, _, _ in INCREMENTS:
+                d = (r.get('increments') or {}).get(f'{added} | {given}')
+                cells.append(f"{d['mean_delta_auc']:+.3f} ({d['p_value_auc']:.3f})" if d else 'n/a')
+            out.append(f"| t+{k} | " + " | ".join(cells) + " |")
+        out += ["", "Further details per horizon: " + "; ".join(
+            f"t+{k}: coefficient on T {r['coef_combined']['T']:+.3f}, T added to rho + all controls "
+            f"{f(r['incremental_H_given_rho_and_controls'], 'mean_delta_auc', '+.3f')} "
+            f"(p {f(r['incremental_H_given_rho_and_controls'], 'p_value_auc', '.3f')}), fitted on {r['n_fit']} windows "
+            f"({r['n_pos_fit']} onsets)" for k, r in ok.items() if r.get('coef_combined')) + ".",
+                "", "p-values are one-sided paired block-bootstrap p-values for H0: the added variable brings no "
+                "out-of-sample AUC. The coefficient on T is standardised, from the rho + T model; a negative value "
+                "means T is used in the opposite direction to H1. \"Drawdown\" is the current scaled drawdown, the "
+                "variable the crash state is defined from; \"all controls\" adds density and total edge weight, "
+                "which are computed from the same graph as T."]
     out += ["", "## 5. Robustness to inference settings", "",
             "Size / power at t+" + str(rep['robustness'][0]['horizon']) + " per alpha; the benchmark is re-estimated in every cell.", "",
             "| dropout p | MC passes | " + " | ".join(f"alpha={a:g}" for a in st['alpha_levels']) + " |",
@@ -478,7 +488,10 @@ def pool_walk_forward(folds: list, n_bootstrap: int = 1000, seed: int = 0) -> di
             'auc': {name: float(roc_auc_score(y_k, v)) for name, v in prob.items()},
             'incremental_H_given_rho': paired('rho', 'combined'),
             'incremental_H_given_rho_and_state': paired('rho_plus_state', 'combined_plus_state'),
-            'incremental_H_given_rho_and_controls': paired('rho_plus_controls', 'combined_plus_controls')}
+            'incremental_H_given_state': paired('state', 'H_plus_state'),
+            'incremental_rho_given_state': paired('state', 'rho_plus_state'),
+            'incremental_H_given_rho_and_controls': paired('rho_plus_controls', 'combined_plus_controls'),
+            'increments': {f'{added} | {given}': paired(base, chal) for added, given, base, chal in INCREMENTS}}
     return pooled
 
 
@@ -529,26 +542,32 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
                        f"{r['n_pre_crash']} | {r['n_episodes']} |")
     out += ["", "AUC of T (threshold-free): " + ", ".join(f"t+{k}: {num(v)}" for k, v in pooled['power']['auc'].items()),
             "", "### 3. Incremental value over the correlation spectral radius", "",
-            "| horizon | AUC rho | AUC T | AUC rho + T | delta AUC (T given rho) | p | AUC rho + drawdown | "
-            "delta AUC (T given rho + drawdown) | p | delta AUC (T given rho + all controls) | p | "
-            "scored on (onsets) | folds used |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+            "Out-of-sample AUC of the seven models built from the statistic T, the spectral radius rho and the "
+            "market's current drawdown (each alone, every pair, all three):", "",
+            "| horizon | " + " | ".join(MODEL_LABELS.values()) + " | scored on (onsets) | folds used |",
+            "|---|" + "---|" * (len(MODEL_LABELS) + 2)]
     for k, r in pooled['incremental'].items():
         if 'warning' in r:
-            out.append(f"| t+{k} | {r['warning']} | | | | | | | | | | | |")
+            out.append(f"| t+{k} | {r['warning']} |" + " |" * (len(MODEL_LABELS) + 1))
             continue
-        d, d2 = r['incremental_H_given_rho'], r['incremental_H_given_rho_and_controls']
-        d1 = r['incremental_H_given_rho_and_state']
-        g = lambda x, key, fmt: num(x[key], fmt) if x else 'n/a'
-        out.append(f"| t+{k} | {num(r['auc']['rho'])} | {num(r['auc']['H'])} | {num(r['auc']['combined'])} | "
-                   f"{g(d, 'mean_delta_auc', '+.3f')} | {g(d, 'p_value_auc', '.3f')} | "
-                   f"{num(r['auc'].get('rho_plus_state'))} | {g(d1, 'mean_delta_auc', '+.3f')} | "
-                   f"{g(d1, 'p_value_auc', '.3f')} | {g(d2, 'mean_delta_auc', '+.3f')} | "
-                   f"{g(d2, 'p_value_auc', '.3f')} | {r['n_test']} ({r['n_pos_test']}) | {r['n_folds_used']} |")
+        out.append(f"| t+{k} | " + " | ".join(num(r['auc'].get(m)) for m in MODEL_LABELS)
+                   + f" | {r['n_test']} ({r['n_pos_test']}) | {r['n_folds_used']} |")
+    out += ["", "### 4. Gain in AUC from adding one variable to a model that does not contain it", "",
+            "p-value in brackets. The main test of the paper is the first column, T added to rho.", "",
+            "| horizon | " + " | ".join(f"{added} added to {given}" for added, given, _, _ in INCREMENTS)
+            + " | T added to rho + all controls |", "|---|" + "---|" * (len(INCREMENTS) + 1)]
+    cell = lambda d: f"{num(d['mean_delta_auc'], '+.3f')} ({num(d['p_value_auc'])})" if d else 'n/a'
+    for k, r in pooled['incremental'].items():
+        if 'warning' in r:
+            continue
+        out.append(f"| t+{k} | " + " | ".join(cell(r['increments'].get(f'{added} | {given}'))
+                                               for added, given, _, _ in INCREMENTS)
+                   + f" | {cell(r['incremental_H_given_rho_and_controls'])} |")
     out += ["", "Pooled AUCs rank the out-of-sample probabilities of all folds together; each fold's probabilities "
             "come from logistic models fitted on that fold's training and validation blocks. p-values are one-sided "
-            "paired block-bootstrap p-values for H0: T adds no out-of-sample AUC. \"rho + drawdown\" uses the "
-            "market-state controls only; \"all controls\" adds density and total edge weight, which are computed "
-            "from the same graph as T.", "",
+            "paired block-bootstrap p-values for H0: the added variable brings no out-of-sample AUC. \"Drawdown\" is "
+            "the current scaled drawdown, the variable the crash state is defined from; \"all controls\" adds density "
+            "and total edge weight, which are computed from the same graph as T.", "",
             "Statistic: " + ("entropy of the graph observed at t (no model)."
                              if settings.get('statistic_source') == 'observed' else
                              "entropy of the model's one-step-ahead forecast graph."), "",
@@ -560,11 +579,196 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
     return path
 
 
+# ======================================================================================================================
+# Walk-forward: saved summary and pooled figures
+# ======================================================================================================================
+# One colour per variable, the same in every figure (validated for colour-blind separation); text stays in ink.
+WF_COLOURS = {'T': '#2a78d6', 'rho': '#eb6834', 'drawdown': '#1baf7a'}
+WF_INK, WF_MUTED, WF_GRID = '#0b0b0b', '#52514e', '#e6e5e0'
+
+
+def walk_forward_summary(folds: list, pooled: dict, settings: dict) -> dict:
+    """Plain-number summary of a walk-forward run (JSON-serialisable): everything the pooled figures need."""
+    num = lambda x: None if x is None or not np.isfinite(x) else float(x)
+    horizons = [int(k) for k in pooled['horizon_targets']]
+    out = {'settings': {**{k: (v if isinstance(v, (str, type(None))) else float(v)) for k, v in settings.items()},
+                        'horizons': horizons}, 'folds': [], 'size': {}, 'power': {}, 'incremental': {},
+           'auc_T': {str(k): num(v) for k, v in pooled['power']['auc'].items()},
+           'n_windows': int(len(pooled['labels'])), 'classifier_auc': num(pooled['classifier_auc'])}
+    for f in folds:
+        inc = f.get('incremental_report', {})
+        out['folds'].append({
+            'fold': int(f['fold']) + 1, 'n_train': int(f['n_train']), 'n_test': int(f['n_test']),
+            'test_start': f['test_start'], 'test_end': f['test_end'],
+            'auc_T': {str(k): num(v) for k, v in f['precrash_report']['power']['auc'].items()},
+            'auc_rho': {str(k): num(inc.get(k, {}).get('auc', {}).get('rho')) for k in horizons},
+            'onsets': {str(k): int(np.sum(t['eligible'] & (t['y'] == 1)))
+                       for k, t in f['precrash_report']['horizon_targets'].items()}})
+    for a, r in pooled['size'].items():
+        out['size'][f'{a:g}'] = None if 'warning' in r else {
+            'size': num(r['size']), 'ci': [num(c) for c in r['size_ci']], 'alpha_in_ci': bool(r['alpha_in_ci'])}
+    for a, by_k in pooled['power']['by_alpha'].items():
+        out['power'][f'{a:g}'] = {str(k): None if 'warning' in r else {
+            'power': num(r['power']), 'ci': [num(c) for c in r['power_ci']],
+            'false_positive_rate': num(r['false_positive_rate']), 'n_pre_crash': int(r['n_pre_crash']),
+            'n_episodes': int(r['n_episodes'])} for k, r in by_k.items()}
+    for k, r in pooled['incremental'].items():
+        out['incremental'][str(k)] = None if 'warning' in r else {
+            'n_test': r['n_test'], 'n_pos_test': r['n_pos_test'],
+            'auc': {MODEL_LABELS[m]: num(r['auc'].get(m)) for m in MODEL_LABELS},
+            'increments': {name: None if d is None else {'delta_auc': num(d['mean_delta_auc']), 'p': num(d['p_value_auc'])}
+                           for name, d in r['increments'].items()}}
+    return out
+
+
+def plot_walk_forward(summary: dict, outdir: str) -> list:
+    """
+    Figures of the POOLED walk-forward results, one PDF each, written to `outdir`:
+      walk_forward_size.pdf        empirical size against the nominal level
+      walk_forward_power.pdf       power and false-alarm rate by horizon, one panel per level
+      walk_forward_models.pdf      out-of-sample AUC of the seven models (T, rho, drawdown, pairs, all), by horizon
+      walk_forward_gains.pdf       gain in AUC from adding each variable to the models that lack it
+      walk_forward_by_fold.pdf     AUC of T and of rho in each test block
+    `summary` is the dictionary of walk_forward_summary (also saved as walk_forward_results.json, so the
+    figures can be redrawn with `python main.py --replot <that file>` without rerunning anything).
+    """
+    from plotly.subplots import make_subplots
+    os.makedirs(outdir, exist_ok=True)
+    horizons = [str(k) for k in summary['settings']['horizons']]
+    hx = [f't+{k}' for k in horizons]
+    base = dict(paper_bgcolor='white', plot_bgcolor='white', font=dict(color=WF_INK, size=13),
+                margin=dict(l=70, r=30, t=70, b=60))
+    written = []
+
+    def finish(fig, name, legend=True):
+        fig.update_xaxes(showline=True, linecolor=WF_MUTED, showgrid=False, ticks='outside', tickcolor=WF_MUTED)
+        fig.update_yaxes(showline=False, showgrid=True, gridcolor=WF_GRID, zeroline=False)
+        fig.update_layout(showlegend=legend, legend=dict(orientation='h', yanchor='bottom', y=-0.32, x=0), **base)
+        path = os.path.join(outdir, name)
+        fig.write_image(path)
+        written.append(path)
+
+    def err(values, cis):
+        return dict(type='data', array=[c[1] - v for v, c in zip(values, cis)],
+                    arrayminus=[v - c[0] for v, c in zip(values, cis)], thickness=1.5, width=6, color=WF_MUTED)
+
+    # ---- 1. size -----------------------------------------------------------------------------------------------
+    rows = [(a, r) for a, r in summary['size'].items() if r]
+    if rows:
+        alphas, sizes = [a for a, _ in rows], [r['size'] for _, r in rows]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=alphas, y=[float(a) for a in alphas], mode='markers', name='nominal level',
+                                 marker=dict(symbol='line-ew-open', size=44, color=WF_INK, line=dict(width=2, color=WF_INK))))
+        fig.add_trace(go.Scatter(x=alphas, y=sizes, mode='markers+text', name='empirical size (95% interval)',
+                                 marker=dict(size=11, color=WF_COLOURS['T']), error_y=err(sizes, [r['ci'] for _, r in rows]),
+                                 text=[f'{s:.3f}' for s in sizes], textposition='middle right',
+                                 textfont=dict(color=WF_INK)))
+        fig.update_layout(title='Size: rejection rate on normal windows, pooled over folds',
+                          xaxis=dict(title='nominal level', type='category'),
+                          yaxis=dict(title='rejection rate', rangemode='tozero'), width=620, height=460)
+        finish(fig, 'walk_forward_size.pdf')
+
+    # ---- 2. power by horizon, one panel per level --------------------------------------------------------------
+    levels = list(summary['power'])
+    fig = make_subplots(rows=1, cols=len(levels), shared_yaxes=True, horizontal_spacing=0.04,
+                        subplot_titles=[f'level {a}' for a in levels])
+    for c, a in enumerate(levels, start=1):
+        ok = [k for k in horizons if summary['power'][a].get(k)]
+        r = [summary['power'][a][k] for k in ok]
+        x = [f't+{k}' for k in ok]
+        fig.add_trace(go.Scatter(x=x, y=[v['false_positive_rate'] for v in r], mode='lines+markers',
+                                 name='false-alarm rate (normal windows)', showlegend=c == 1, legendgroup='fpr',
+                                 line=dict(color=WF_MUTED, width=2, dash='dash'),
+                                 marker=dict(size=8, symbol='square', color=WF_MUTED)), row=1, col=c)
+        fig.add_trace(go.Scatter(x=x, y=[v['power'] for v in r], mode='lines+markers',
+                                 name='power (crash onsets; 95% interval over episodes)', showlegend=c == 1,
+                                 legendgroup='power', line=dict(color=WF_COLOURS['T'], width=2),
+                                 marker=dict(size=9, color=WF_COLOURS['T']),
+                                 error_y=err([v['power'] for v in r], [v['ci'] for v in r])), row=1, col=c)
+        fig.update_xaxes(type='category', title_text='horizon (hours ahead)', row=1, col=c)
+    fig.update_yaxes(title_text='rejection rate', rangemode='tozero', row=1, col=1)
+    fig.update_layout(title='Power of the test by horizon, pooled over folds', width=330 * len(levels) + 80, height=470)
+    finish(fig, 'walk_forward_power.pdf')
+
+    # ---- 3. the seven models -----------------------------------------------------------------------------------
+    inc = {k: summary['incremental'].get(k) for k in horizons if summary['incremental'].get(k)}
+    if inc:
+        models = list(MODEL_LABELS.values())
+        colour = lambda m: WF_COLOURS.get(m, WF_INK)             # single-variable models wear their variable's colour
+        fig = make_subplots(rows=1, cols=len(inc), shared_yaxes=True, horizontal_spacing=0.03,
+                            subplot_titles=[f't+{k}' for k in inc])
+        for c, (k, r) in enumerate(inc.items(), start=1):
+            vals = [r['auc'][m] for m in models]
+            fig.add_trace(go.Scatter(x=vals, y=models, mode='markers+text', showlegend=False,
+                                     marker=dict(size=11, color=[colour(m) for m in models]),
+                                     text=['' if v is None else f'{v:.2f}' for v in vals], textposition='middle right',
+                                     textfont=dict(color=WF_INK, size=11)), row=1, col=c)
+            fig.add_vline(x=0.5, line=dict(color=WF_MUTED, width=1, dash='dash'), row=1, col=c)
+            fig.update_xaxes(range=[0.38, 1.08], tickvals=[0.5, 0.75, 1.0], title_text='AUC', row=1, col=c)
+        fig.update_yaxes(autorange='reversed', showgrid=False)
+        fig.update_layout(title='Out-of-sample AUC of each model by horizon (dashed line: chance)',
+                          width=250 * len(inc) + 170, height=430)
+        finish(fig, 'walk_forward_models.pdf', legend=False)
+
+        # ---- 4. gains: one panel per variable added ------------------------------------------------------------
+        added_vars = ['T', 'rho', 'drawdown']
+        dashes = ['solid', 'dash', 'dot']
+        # each panel has its own y-scale (the drawdown's gains are an order of magnitude larger than the others)
+        fig = make_subplots(rows=1, cols=3, shared_yaxes=False, horizontal_spacing=0.07,
+                            subplot_titles=[f'{v} added to ...' for v in added_vars])
+        for c, v in enumerate(added_vars, start=1):
+            for dash, (added, given, _, _) in zip(dashes, [i for i in INCREMENTS if i[0] == v]):
+                res = [inc[k]['increments'].get(f'{added} | {given}') for k in inc]
+                y = [None if d is None else d['delta_auc'] for d in res]
+                sig = [d is not None and d['p'] is not None and d['p'] < 0.05 for d in res]
+                fig.add_trace(go.Scatter(
+                    x=[None], y=[None], mode='lines', name=f'{added} added to {given}',      # legend entry: line only
+                    line=dict(color=WF_COLOURS[v], width=2, dash=dash)), row=1, col=c)
+                fig.add_trace(go.Scatter(
+                    x=[f't+{k}' for k in inc], y=y, mode='lines+markers', showlegend=False,
+                    line=dict(color=WF_COLOURS[v], width=2, dash=dash),
+                    marker=dict(size=10, color=[WF_COLOURS[v] if s else 'white' for s in sig],
+                                line=dict(color=WF_COLOURS[v], width=2))), row=1, col=c)
+            fig.add_hline(y=0, line=dict(color=WF_MUTED, width=1), row=1, col=c)
+            fig.update_xaxes(type='category', title_text='horizon (hours ahead)', row=1, col=c)
+        fig.update_yaxes(title_text='gain in AUC', row=1, col=1)
+        fig.update_layout(title='Gain in out-of-sample AUC from adding one variable (filled marker: p < 0.05; '
+                                'open: not significant). Each panel has its own scale.', width=1120, height=540)
+        finish(fig, 'walk_forward_gains.pdf')
+        fig.update_layout(legend=dict(orientation='h', yanchor='bottom', y=-0.42, x=0, entrywidthmode='fraction',
+                                      entrywidth=0.33))
+        fig.write_image(os.path.join(outdir, 'walk_forward_gains.pdf'))
+
+    # ---- 5. by fold ----------------------------------------------------------------------------------------------
+    k1 = horizons[0]
+    labels = [f"{f['test_start'][:7]}<br>fold {f['fold']}" for f in summary['folds']]
+    fig = go.Figure()
+    series = {name: [f[key].get(k1) for f in summary['folds']] for name, key in (('T', 'auc_T'), ('rho', 'auc_rho'))}
+    for name, other in (('T', 'rho'), ('rho', 'T')):
+        y = series[name]
+        # value labels: above the point for the higher of the two series in each block, below for the lower
+        above = [o is None or (v is not None and v >= o) for v, o in zip(y, series[other])]
+        if name == 'rho':
+            above = [a and v != o for a, v, o in zip(above, y, series[other])]
+        fig.add_trace(go.Scatter(x=labels, y=y, mode='lines+markers+text', name=f'{name} alone',
+                                 line=dict(color=WF_COLOURS[name], width=2), marker=dict(size=9, color=WF_COLOURS[name]),
+                                 text=['' if v is None else f'{v:.2f}' for v in y],
+                                 textposition=['top center' if a else 'bottom center' for a in above],
+                                 textfont=dict(color=WF_INK, size=11)))
+    fig.add_hline(y=0.5, line=dict(color=WF_MUTED, width=1, dash='dash'))
+    fig.update_layout(title=f'AUC at t+{k1} in each test block (dashed line: chance)',
+                      xaxis=dict(title='test block (start month)', type='category'),
+                      yaxis=dict(title='AUC', range=[0.2, 1.0]), width=140 * len(labels) + 220, height=470)
+    finish(fig, 'walk_forward_by_fold.pdf')
+    print(f"[plot_walk_forward] saved {len(written)} figures to {outdir}")
+    return written
+
+
 def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_period: int,
                      start_date: str, end_date: str, n_folds: int = 4, oos_frac: float = 0.5, val_frac: float = 0.2,
                      figures_dir: str = None, mc_samples: int = 30, mc_dropout_p=None, validation_kwargs: dict = None,
                      n_bootstrap: int = 1000, glasso_cache_path: str = 'auto', verbose: bool = True,
-                     **pipeline_kwargs) -> dict:
+                     pooled_plots: bool = True, **pipeline_kwargs) -> dict:
     """
     Expanding-window (walk-forward) evaluation of the PreCrash test: run_pipeline is run once per fold
     with the split of walk_forward_split (model retrained on a growing history, tested on the next
@@ -575,7 +779,11 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
     the model training and the checks are repeated. To keep that affordable, the robustness grid and the
     MC-convergence check are reduced to the reported inference setting in each fold and the ablation
     ladder is skipped (pass validation_kwargs / run_ablation=True to change this); figures are not drawn
-    per fold. Other keyword arguments are passed to run_pipeline.
+    per fold. The POOLED results are saved to <figures_dir>/walk_forward_results.json and, unless
+    pooled_plots=False, drawn by plot_walk_forward (five PDFs in <figures_dir>). A failure while drawing
+    (e.g. no Chrome for the PDF export) does not lose the run: the saved file can be redrawn later with
+    `python main.py --replot <figures_dir>/walk_forward_results.json`.
+    Other keyword arguments are passed to run_pipeline.
     """
     figures_dir = figures_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figures')
     if glasso_cache_path == 'auto':
@@ -610,7 +818,20 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
     settings = {'n_folds': n_folds, 'oos_frac': oos_frac, 'val_frac': val_frac, 'embargo': model.tgnn_embargo,
                 'statistic_source': model.statistic_source}
     path = write_walk_forward_report(folds, pooled, settings, os.path.join(figures_dir, 'walk_forward_report.md'))
-    return {'folds': folds, 'pooled': pooled, 'settings': settings, 'report_path': path}
+    summary = walk_forward_summary(folds, pooled, settings)
+    results_path = os.path.join(figures_dir, 'walk_forward_results.json')
+    with open(results_path, 'w') as fh:
+        json.dump(summary, fh, indent=1)
+    print(f"[run_walk_forward] saved pooled results to {results_path}")
+    figure_paths = []
+    if pooled_plots:
+        try:
+            figure_paths = plot_walk_forward(summary, figures_dir)
+        except Exception as exc:                      # a missing browser for the PDF export must not lose the run
+            print(f"[run_walk_forward] WARNING: figures were NOT written ({type(exc).__name__}: {str(exc)[:200]}). "
+                  f"The results are saved; redraw with: python main.py --replot {results_path}")
+    return {'folds': folds, 'pooled': pooled, 'settings': settings, 'report_path': path, 'summary': summary,
+            'results_path': results_path, 'figure_paths': figure_paths}
 
 
 if __name__ == '__main__':
@@ -672,7 +893,14 @@ if __name__ == '__main__':
                              'walk_forward_report.md). Default 4; 0 = single train / validation / test split.')
     parser.add_argument('--oos_frac', type=float, default=0.5,
                         help='Walk-forward only: share of the sample covered by the pooled test blocks.')
+    parser.add_argument('--replot', type=str, default=None,
+                        help='Path to a walk_forward_results.json: redraw the pooled figures next to it and exit '
+                             '(nothing is recomputed).')
     args = parser.parse_args()
+    if args.replot:
+        with open(args.replot) as fh:
+            plot_walk_forward(json.load(fh), args.figures_dir or os.path.dirname(os.path.abspath(args.replot)))
+        raise SystemExit(0)
     date_range = pd.date_range(start=args.start_date, end=args.end_date, inclusive='left')
     training_end_date = date_range[int(.7 * (len(date_range)))]
     test_frac = round(1 - ((date_range.get_loc(training_end_date) + 1) / len(date_range)), 2)
@@ -753,10 +981,9 @@ if __name__ == '__main__':
                  statistic_source=args.statistic_source,
                  entropy_top_k=args.entropy_top_k,
                  benchmark_window=int(round(args.benchmark_window_days * graphs_per_day)) or None,
-                 # current scaled drawdown (observable at each bar) as a control in the incremental-value test
                  crash_state=label_reader_obj.drawdown[['scaled_drawdown']])
     if args.walk_forward_folds:
-        common.pop('make_plots')
-        run_walk_forward(n_folds=args.walk_forward_folds, oos_frac=args.oos_frac, **common)
+        pooled_plots = common.pop('make_plots')
+        run_walk_forward(pooled_plots=pooled_plots, n_folds=args.walk_forward_folds, oos_frac=args.oos_frac, **common)
     else:
         run_pipeline(test_frac=test_frac, **common)

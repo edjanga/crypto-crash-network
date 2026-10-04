@@ -202,6 +202,17 @@ def _design(block: dict):
 
 
 NETWORK_CONTROLS = ('density', 'total_edge_weight')
+# The seven models built from the statistic T, the spectral radius rho and the market's current drawdown:
+# each alone, every pair, and all three. Keys are the design names used in the report dictionaries.
+MODEL_LABELS = {'H': 'T', 'rho': 'rho', 'state': 'drawdown', 'combined': 'T + rho', 'H_plus_state': 'T + drawdown',
+                'rho_plus_state': 'rho + drawdown', 'combined_plus_state': 'T + rho + drawdown'}
+# (variable added, what the model already contains, baseline design, challenger design)
+INCREMENTS = [('T', 'rho', 'rho', 'combined'), ('T', 'drawdown', 'state', 'H_plus_state'),
+              ('T', 'rho + drawdown', 'rho_plus_state', 'combined_plus_state'),
+              ('rho', 'T', 'H', 'combined'), ('rho', 'drawdown', 'state', 'rho_plus_state'),
+              ('rho', 'T + drawdown', 'H_plus_state', 'combined_plus_state'),
+              ('drawdown', 'T', 'H', 'H_plus_state'), ('drawdown', 'rho', 'rho', 'rho_plus_state'),
+              ('drawdown', 'T + rho', 'combined', 'combined_plus_state')]
 
 
 def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n_bootstrap: int = 1000,
@@ -266,6 +277,8 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
                 d['combined_plus_controls'] = np.column_stack([rho[m], T[m]] + cols)
             if has_state:
                 state_cols = [Z[name][m] for name in state_names]
+                d['state'] = np.column_stack(state_cols)                      # market state alone
+                d['H_plus_state'] = np.column_stack([T[m]] + state_cols)
                 d['rho_plus_state'] = np.column_stack([rho[m]] + state_cols)
                 d['combined_plus_state'] = np.column_stack([rho[m], T[m]] + state_cols)
             return d
@@ -284,6 +297,12 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
             'n_fit': int(len(y_f)), 'n_pos_fit': int(y_f.sum()), 'n_test': int(len(y_s)), 'n_pos_test': int(y_s.sum()),
             'controls': control_names, 'state_controls': state_names if has_state else [],
             'incremental_H_given_rho_and_state': paired('rho_plus_state', 'combined_plus_state') if has_state else None,
+            # T and rho each tested against the market state ALONE, on equal footing
+            'incremental_H_given_state': paired('state', 'H_plus_state') if has_state else None,
+            'incremental_rho_given_state': paired('state', 'rho_plus_state') if has_state else None,
+            # gain from adding each of T / rho / drawdown to every model that does not contain it
+            'increments': {f'{added} | {given}': paired(base, chal) for added, given, base, chal in INCREMENTS
+                           if base in evals and chal in evals},
             'auc': {name: e['auc'] for name, e in evals.items()},
             'brier': {name: e['brier'] for name, e in evals.items()},
             'incremental_H_given_rho': paired('rho', 'combined'),
