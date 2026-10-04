@@ -664,6 +664,8 @@ if __name__ == '__main__':
                         help='Graph whose entropy defines the statistic: observed = the graph at t (default; the '
                              'model forecast is reported as a comparison); forecast = the model forecast of the '
                              'graph at t+1.')
+    parser.add_argument('--use_options', action='store_true',
+                        help='Add the option-implied (SVIX) series to the network (off by default; see DataReader).')
     parser.add_argument('--walk_forward_folds', type=int, default=4,
                         help='Expanding-window evaluation: retrain the model this many times on a growing history, '
                              'each time testing on the next block, and pool the test blocks (writes '
@@ -682,7 +684,7 @@ if __name__ == '__main__':
     # the number of crash episodes (the [add_drawdown_dummy] line).
     data_reader_obj = DataReader(target_path=args.target_path, start_date=args.start_date, end_date=args.end_date,
                                  freq=args.freq, crash_share=args.crash_share,
-                                 calibration_frac=1 - args.val_frac - test_frac)
+                                 calibration_frac=1 - args.val_frac - test_frac, use_options=args.use_options)
     data_reader_obj.uncertainty_type = args.uncertainty_type
     network_table = data_reader_obj.network_table.collect().to_pandas().set_index(['underlying_name', 'timestamp'])
     network_table = network_table.stack().reset_index([0, -1]).rename(columns={'level_2': 'features', 0: 'values'})
@@ -690,6 +692,21 @@ if __name__ == '__main__':
     # One 0/1 crash-state flag per bar, observable at that bar (volatility-scaled trailing drawdown);
     # the label of a window is the flag one bar after its last input.
     bars_per_day = data_reader_obj.intraday_periods
+    expected_bars = len(date_range) * bars_per_day
+    spacing = network_table.index.to_series().diff().median() if len(network_table) > 1 else None
+    print(f"[main] network table: {network_table.shape[0]} bars x {network_table.shape[1]} series "
+          f"({expected_bars} bars expected for {len(date_range)} days at freq={args.freq})"
+          + (f", from {network_table.index[0]} to {network_table.index[-1]}, median spacing {spacing}"
+             if len(network_table) else "")
+          + f"; perpetuals: {'yes' if data_reader_obj._perp_data is not None else 'NO FILES FOUND'}; options: "
+          + (f"used ({data_reader_obj.n_option_files} files)" if data_reader_obj._svix is not None else
+             f"not used ({data_reader_obj.n_option_files} files found)"))
+    if network_table.shape[0] < 0.5 * expected_bars:
+        raise ValueError(
+            f"The network table has {network_table.shape[0]} bars where about {expected_bars} are expected for "
+            f"{args.start_date} to {args.end_date} at freq={args.freq}, so most of the period is missing. Check that "
+            f"--target_path ({args.target_path}) holds spot files for every day of the range (pattern "
+            f"<target_path>/*/*/spot/<date>), and see the '[main] network table' line above for the dates covered.")
     label_reader_obj = data_reader_obj
     if args.graph_freq and pd.to_timedelta(args.graph_freq) != pd.to_timedelta(args.freq):
         if pd.to_timedelta(args.graph_freq) < pd.to_timedelta(args.freq):
@@ -715,8 +732,11 @@ if __name__ == '__main__':
         raise ValueError(f"Each graph would be estimated on {window_bars} bars, too few for transfer entropy between "
                          f"{network_table.shape[1]} series. Use a longer --window_hours or a finer --freq.")
     if usable < 0.5 * len(graph_grid):
-        raise ValueError(f"The estimation window of {window_bars} bars ({window_bars / bars_per_day:.0f} days) leaves "
-                         f"fewer than half of the sample as usable graphs. Use a smaller --L or set --window_hours.")
+        raise ValueError(f"Only {len(graph_grid)} of the {network_table.shape[0]} bars fall on the "
+                         f"{args.graph_freq or args.freq} graph grid, and the estimation window of {window_bars} bars "
+                         f"plus L={args.L} leaves {max(usable, 0)} usable graphs -- fewer than half. Either the sample "
+                         f"is too short, the bar timestamps are not aligned to the graph grid (see the median spacing "
+                         f"in the '[main] network table' line), or --window_hours / --L are too large.")
     default_graphs = not (args.graph_freq or args.window_hours or args.te_surrogates)
     figures_dir = args.figures_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figures')
     # the GLASSO fits depend on the bars and the window, so each configuration gets its own cache file

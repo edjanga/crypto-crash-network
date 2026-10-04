@@ -30,7 +30,9 @@ def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
     df['expiration'] = pd.to_datetime(df['expiration'], utc=True)
     keep = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'mid_price']
     df = df[keep].set_index('timestamp').sort_index()
-    resampled = df.groupby('symbol', group_keys=True).resample(freq).last()
+    # pd.to_timedelta: as a pandas OFFSET string '5m' means five MONTHS (minutes are 'min'), whereas polars --
+    # which the rest of DataReader uses -- reads '5m' as five minutes. A Timedelta is unambiguous.
+    resampled = df.groupby('symbol', group_keys=True).resample(pd.to_timedelta(freq)).last()
     if 'symbol' in resampled.columns:
         resampled = resampled.drop(columns='symbol')
     resampled = resampled.groupby(level='symbol').ffill()
@@ -211,8 +213,11 @@ def add_drawdown_dummy(df: pl.DataFrame | pl.LazyFrame, freq: str, crash_share: 
 class DataReader:
 
     def __init__(self, target_path: str, start_date: str, end_date: str, crash_share: float = 0.05,
-                 freq: str = '1h', calibration_frac: float = 0.5):
+                 freq: str = '1h', calibration_frac: float = 0.5, use_options: bool = False):
         """
+        use_options: add the option-implied (SVIX) series to the network. Off by default: they are joined
+        by exact timestamp, so every bar without an option value is dropped from the whole table, and
+        they add three series per asset (the network then differs from one built without options).
         crash_share: share of bars in the crash state over the calibration period (see
         add_drawdown_dummy). Replaces the old `drawdown_threshold` (a fixed percentage fall).
         calibration_frac: first share of the sample on which the crash threshold is set; pass the
@@ -323,7 +328,8 @@ class DataReader:
             [path
              for date in self._date_range
              for path in Path(self._target_path).glob(f'*/*/options/{date.strftime(DATE_FORMAT)}')]
-        if len(option_chain_paths) > 0:
+        self.n_option_files = len(option_chain_paths)
+        if use_options and len(option_chain_paths) > 0:
             self._svix = dict()
             for underlying_name in SYMBOLS[:1]:
                 symbol_option_chain_paths = \
