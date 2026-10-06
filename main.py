@@ -1205,7 +1205,7 @@ if __name__ == '__main__':
                         help='Run the simulation study (size and power on simulated data, by network size) and '
                              'exit; needs no market data. Uses --freq, --window_hours, --te_surrogates, '
                              '--alpha_levels, --cpu_count and --figures_dir (default ./figures_simulation).')
-    parser.add_argument('--sim_n_nodes', type=int, nargs='+', default=[5, 10, 15, 20, 30],
+    parser.add_argument('--sim_n_nodes', type=int, nargs='+', default=[5, 10, 15, 20, 30, 50, 100],
                         help='Simulation: network sizes N.')
     parser.add_argument('--sim_strengths', type=float, nargs='+', default=[0.05, 0.10, 0.15, 0.20],
                         help='Simulation: coefficient of the additional (diffuse) links in the stressed regime.')
