@@ -8,6 +8,19 @@ import polars as pl
 import numpy as np
 import re
 from config import SYMBOLS, DATE_FORMAT
+
+# Assets left out of the network and of the market index, whatever files the data directory holds
+# (the files are found by pattern, not from config.SYMBOLS).
+EXCLUDED_ASSETS = ('XRP',)
+
+
+def _kept_assets():
+    """Row filter: the asset name does not contain any excluded ticker (so 'XRP' and 'XRPUSDT' both go)."""
+    name = pl.col('underlying_name').cast(pl.Utf8).str.to_uppercase()
+    keep = pl.lit(True)
+    for ticker in EXCLUDED_ASSETS:
+        keep = keep & ~name.str.contains(ticker, literal=True)
+    return keep
 import polars as pl
 import numpy as np
 import pandas as pd
@@ -175,7 +188,10 @@ def add_drawdown_dummy(df: pl.DataFrame | pl.LazyFrame, freq: str, crash_share: 
     tmp = tmp.with_columns(
         [(pl.col('price') / pl.col('price').rolling_max(window_size=drawdown_window + 1) - 1.0).alias('drawdown'),
          pl.col('market_returns').rolling_std(window_size=vol_window).shift(drawdown_window + 1)
-         .alias('volatility')])
+         .alias('volatility'),
+         # realised volatility of the index over the `drawdown_window` bars that END at s (bars before s only):
+         # the plain "how turbulent is the market right now" measure, used as a competitor of the network statistics
+         pl.col('market_returns').rolling_std(window_size=drawdown_window).shift(1).alias('realised_volatility')])
     tmp = tmp.with_columns(
         (pl.col('drawdown') / (pl.col('volatility') * float(np.sqrt(drawdown_window)))).alias('scaled_drawdown'))
     tmp = tmp.collect()
@@ -238,6 +254,7 @@ class DataReader:
         self._spot_data = \
             self._spot_data.select(['timestamp', 'symbol', 'mid_price[0]']).rename({'symbol': 'underlying_name',
                                                                                     'mid_price[0]': 'underlying_price'})
+        self._spot_data = self._spot_data.filter(_kept_assets())
         self._spot_data = self._spot_data.sort(['underlying_name', 'timestamp'])
         self._spot_data = self._spot_data.with_columns(
             pl.col('underlying_price').log().diff().over('underlying_name').alias('log_returns'))
@@ -253,7 +270,7 @@ class DataReader:
                                       vol_window=7 * self._n_intraday_periods,
                                       calibration_frac=calibration_frac)
         self.drawdown = drawdown.select(['timestamp', 'drawdown', 'drawdown_cutoff', 'scaled_drawdown',
-                                         'drawdown_dummy']).to_pandas()
+                                         'realised_volatility', 'drawdown_dummy']).to_pandas()
         self.drawdown = self.drawdown.set_index('timestamp')
         self._resampled_vols_spots = self._spot_data.sort(['underlying_name', 'timestamp'])
         self._resampled_vols_spots = self._resampled_vols_spots.drop_nulls('log_returns')
@@ -284,6 +301,7 @@ class DataReader:
                     [pl.col(name).cast(pl.Float64, strict=False)
                      for name in ('underlying_price', 'price', 'open_interest')])
                  for path in perp_paths], how='vertical_relaxed')
+            self._perp_data = self._perp_data.filter(_kept_assets())
             self._perp_data = \
                 self._perp_data.with_columns((pl.col('underlying_price').sub(pl.col('price'))).alias('perp_basis'))
             self._perp_data = \
@@ -353,7 +371,8 @@ class DataReader:
             self._master_table = self._master_table.join(self._svix, on='timestamp')
         if self._perp_data is not None:
             self._master_table = \
-                self._master_table.join(self._perp_data, on=['underlying_name', 'timestamp'], how='left')
+                self._master_table.join(_standardise_timestamp(self._perp_data),
+                                        on=['underlying_name', 'timestamp'], how='left')
         self.network_table = None
 
     @property
