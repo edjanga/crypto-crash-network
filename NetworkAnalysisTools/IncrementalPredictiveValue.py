@@ -178,7 +178,6 @@ def _bootstrap_auc_brier_diff(y_test: np.ndarray, prob_baseline: np.ndarray, pro
         if len(np.unique(y_b)) < 2:
             continue
         auc_deltas.append(roc_auc_score(y_b, prob_challenger[idx]) - roc_auc_score(y_b, prob_baseline[idx]))
-        # lower Brier is better -> positive delta means challenger improves
         brier_deltas.append(brier_score_loss(y_b, prob_baseline[idx]) - brier_score_loss(y_b, prob_challenger[idx]))
     auc_deltas, brier_deltas = np.asarray(auc_deltas), np.asarray(brier_deltas)
     return {
@@ -202,17 +201,26 @@ def _design(block: dict):
 
 
 NETWORK_CONTROLS = ('density', 'total_edge_weight')
-# The seven models built from the statistic T, the spectral radius rho and the market's current drawdown:
-# each alone, every pair, and all three. Keys are the design names used in the report dictionaries.
-MODEL_LABELS = {'H': 'T', 'rho': 'rho', 'state': 'drawdown', 'combined': 'T + rho', 'H_plus_state': 'T + drawdown',
-                'rho_plus_state': 'rho + drawdown', 'combined_plus_state': 'T + rho + drawdown'}
+STATE_CONTROLS = ('scaled_drawdown',)          # the variable the crash state is defined from
+VOLATILITY_CONTROL = 'realised_volatility'     # plain market volatility, a competitor of the network statistics
+FORECAST_CONTROL = 'tgnn_probability'          # log-odds of the crash probability predicted by the TGNN
+# The seven models built from the statistic T, the spectral radius rho and the market's current drawdown
+# (each alone, every pair, all three), and three with the market's realised volatility (alone, with T, with rho).
+# Keys are the design names used in the report dictionaries; a model is absent when its inputs were not supplied.
+MODEL_LABELS = {'H': 'T', 'rho': 'rho', 'state': 'drawdown', 'vol': 'volatility', 'combined': 'T + rho',
+                'H_plus_state': 'T + drawdown', 'rho_plus_state': 'rho + drawdown',
+                'combined_plus_state': 'T + rho + drawdown', 'H_plus_vol': 'T + volatility',
+                'rho_plus_vol': 'rho + volatility', 'fc': 'TGNN', 'H_plus_fc': 'T + TGNN'}
 # (variable added, what the model already contains, baseline design, challenger design)
 INCREMENTS = [('T', 'rho', 'rho', 'combined'), ('T', 'drawdown', 'state', 'H_plus_state'),
               ('T', 'rho + drawdown', 'rho_plus_state', 'combined_plus_state'),
               ('rho', 'T', 'H', 'combined'), ('rho', 'drawdown', 'state', 'rho_plus_state'),
               ('rho', 'T + drawdown', 'H_plus_state', 'combined_plus_state'),
               ('drawdown', 'T', 'H', 'H_plus_state'), ('drawdown', 'rho', 'rho', 'rho_plus_state'),
-              ('drawdown', 'T + rho', 'combined', 'combined_plus_state')]
+              ('drawdown', 'T + rho', 'combined', 'combined_plus_state'),
+              ('T', 'volatility', 'vol', 'H_plus_vol'), ('rho', 'volatility', 'vol', 'rho_plus_vol'),
+              ('volatility', 'T', 'H', 'H_plus_vol'), ('volatility', 'rho', 'rho', 'rho_plus_vol'),
+              ('T', 'TGNN', 'fc', 'H_plus_fc'), ('TGNN', 'T', 'H', 'H_plus_fc')]
 
 
 def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n_bootstrap: int = 1000,
@@ -247,8 +255,12 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
     # Market-state controls (e.g. the current scaled drawdown) are also tested on their own. The network
     # controls (density, total edge weight) are computed from the same graph as T, so on a sparse graph
     # they carry much of what the entropy measures and "T given all controls" partly tests T against itself.
-    state_names = [name for name in control_names if name not in NETWORK_CONTROLS]
-    has_state = 0 < len(state_names) < len(control_names)
+    state_names = [name for name in control_names if name in STATE_CONTROLS]
+    has_state = len(state_names) > 0
+    has_vol = VOLATILITY_CONTROL in control_names
+    has_fc = FORECAST_CONTROL in control_names
+    # the TGNN probability is a competitor, never part of the "all controls" set
+    control_names = [name for name in control_names if name != FORECAST_CONTROL]
     if verbose:
         dropped = int((~ok_f).sum() + (~ok_s).sum())
         if dropped:
@@ -281,6 +293,15 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
                 d['H_plus_state'] = np.column_stack([T[m]] + state_cols)
                 d['rho_plus_state'] = np.column_stack([rho[m]] + state_cols)
                 d['combined_plus_state'] = np.column_stack([rho[m], T[m]] + state_cols)
+            if has_vol:
+                vol = Z[VOLATILITY_CONTROL][m]
+                d['vol'] = vol.reshape(-1, 1)
+                d['H_plus_vol'] = np.column_stack([T[m], vol])
+                d['rho_plus_vol'] = np.column_stack([rho[m], vol])
+            if has_fc:
+                fc = Z[FORECAST_CONTROL][m]
+                d['fc'] = fc.reshape(-1, 1)
+                d['H_plus_fc'] = np.column_stack([T[m], fc])
             return d
         X_f, X_s = designs(T_f, rho_f, Z_f, mf), designs(T_s, rho_s, Z_s, ms)
         fitted = {name: _fit_logreg(X, y_f) for name, X in X_f.items()}
@@ -332,7 +353,8 @@ def print_incremental_summary(report: dict) -> None:
         if 'warning' in r:
             print(f"  {r['warning']}")
             continue
-        print(f"  fitted on {r['n_fit']} windows ({r['n_pos_fit']} onsets); scored on {r['n_test']} ({r['n_pos_test']} onsets)")
+        print(f"  fitted on {r['n_fit']} windows ({r['n_pos_fit']} onsets); scored on {r['n_test']} "
+              f"({r['n_pos_test']} onsets)")
         if r.get('coef_combined'):
             print(f"  standardised coefficients in rho + T model: rho={r['coef_combined']['rho']:+.3f}  "
                   f"T={r['coef_combined']['T']:+.3f}" + ("   [T enters NEGATIVELY: opposite to H1]"
@@ -372,19 +394,20 @@ def plot_incremental_value(report: dict, outdir: str = './figures') -> Dict[str,
         print("[plot_incremental_value] nothing to plot -- every horizon was skipped.")
         return figs
 
-    # Figure 1: AUC by horizon, rho-only vs H-only vs combined
+    # Figure 1: Out-of-sample AUC comparison across forecast horizons
     fig = go.Figure()
     for key, color, label in [('rho', _BLUE, 'rho only'), ('H', _RED, 'T only'), ('combined', _GREEN, 'rho + T')]:
         fig.add_trace(go.Bar(name=label, x=[f't+{h}' for h in valid_hs],
                              y=[report[h]['auc'][key] for h in valid_hs], marker=dict(color=color)))
     fig.add_hline(y=0.5, line=dict(color='black', dash='dash'), annotation=dict(text='chance'))
-    fig.update_layout(title='Incremental Value: out-of-sample AUC by horizon', barmode='group',
-                      yaxis=dict(title='AUC', range=[0, 1]), xaxis=dict(title='forecast horizon (steps ahead)', type='category'),
-                      width=800, height=450, paper_bgcolor='white', plot_bgcolor='white')
+    fig.update_layout(title='Comparative Out-of-Sample Predictive Performance Across Forecast Horizons (AUC)',
+                      barmode='group',
+                      yaxis=dict(title='AUC', range=[0, 1]),
+                      xaxis=dict(title='Forecast Horizon (Steps Ahead)', type='category'),
+                      width=900, height=450, paper_bgcolor='white', plot_bgcolor='white')
     fig.write_image(f'{outdir}/incremental_auc.pdf'); figs['auc'] = fig
 
-    # Figure 2: incremental AUC from adding T, against rho alone and against rho + controls,
-    # with the bootstrap p-values annotated (a bar is green when p < 0.05).
+    # Figure 2: Incremental AUC (delta AUC) with moving-block bootstrap p-values
     fig = go.Figure()
     for key, label in [('incremental_H_given_rho', 'T given rho'),
                        ('incremental_H_given_rho_and_controls', 'T given rho + controls')]:
@@ -398,9 +421,13 @@ def plot_incremental_value(report: dict, outdir: str = './figures') -> Dict[str,
                                          pattern=dict(shape='' if key == 'incremental_H_given_rho' else '/')),
                              text=[f'p={p:.3f}' if np.isfinite(p) else 'n/a' for p in pvals], textposition='outside'))
     fig.add_hline(y=0, line=dict(color='black', dash='dash'))
-    fig.update_layout(title='Incremental AUC from adding T (green: p<0.05; hatched: with controls)', barmode='group',
-                      yaxis=dict(title='delta AUC'), xaxis=dict(title='forecast horizon (steps ahead)', type='category'),
-                      width=850, height=450, paper_bgcolor='white', plot_bgcolor='white')
+    fig.update_layout(title='Marginal Out-of-Sample Predictive Contribution (ΔAUC) of the PreCrash Statistic<br>'
+                            'Conditional on the Spectral Radius and Control Covariates'
+                            '<br><sup>Green: p < 0.05 (paired block bootstrap); hatched: with control covariates</sup>',
+                      barmode='group',
+                      yaxis=dict(title='Δ AUC'),
+                      xaxis=dict(title='Forecast Horizon (Steps Ahead)', type='category'),
+                      width=900, height=500, margin=dict(t=110), paper_bgcolor='white', plot_bgcolor='white')
     fig.write_image(f'{outdir}/incremental_delta_auc.pdf'); figs['delta_auc'] = fig
 
     print(f"[plot_incremental_value] saved 2 figures to {outdir}/")

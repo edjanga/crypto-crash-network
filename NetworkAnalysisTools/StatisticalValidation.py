@@ -488,6 +488,9 @@ def run_full_precrash_validation(network_model_obj, loader, normal_loader=None,
     if verbose:
         print("[2/5] Power by horizon ...")
     report['power'] = assess_power(bench, targets, seed=seed)
+    if report['settings']['statistic_source'] == 'observed':
+        # the statistic is the entropy of the observed graph: no forecast, no MC dropout, nothing more to check
+        return report
     if verbose:
         print("[3/5] Forecast content ...")
     report['forecast_content'] = assess_forecast_content(network_model_obj, loader, normal_loader, T, targets,
@@ -509,7 +512,7 @@ def print_precrash_summary(report: dict) -> None:
     s = report['settings']
     print("\n" + "=" * 100 + "\nPRECRASH TEST -- VALIDATION SUMMARY\n" + "=" * 100)
     w = s.get('benchmark_window')
-    print(f"T_t = H(G_hat_t+1) - H_bar^N (mean H_bar^N = {report['H_normal']:.4f}); reject when T_t > F_0^-1(1 - alpha)\n"
+    print(f"T_t = H({'G_t' if s.get('statistic_source') == 'observed' else 'G_hat_t+1'}) - H_bar^N (mean H_bar^N = {report['H_normal']:.4f}); reject when T_t > F_0^-1(1 - alpha)\n"
           f"benchmark: {'fixed, normal validation windows' if w is None else f'rolling, normal windows among the previous {w}'}"
           f"; entropy on {'all edges' if not s.get('entropy_top_k') else 'the top ' + str(s['entropy_top_k']) + ' edges per node'}\n"
           f"(M={s['n_samples']}, dropout p={s['mc_dropout_p']}, block length={s['block_len']})")
@@ -531,6 +534,9 @@ def print_precrash_summary(report: dict) -> None:
                   f"FPR={r['false_positive_rate']:.3f}  n_pre_crash={r['n_pre_crash']} in {r['n_episodes']} episodes  "
                   f"n_normal={r['n_normal']}")
     print("    AUC of T by horizon: " + ", ".join(f"k={k}: {v:.3f}" for k, v in report['power']['auc'].items()))
+    if 'forecast_content' not in report:
+        print("=" * 100)
+        return
     fc = report['forecast_content']
     g = fc['graph']
     print(f"\n[3] FORECAST CONTENT -- TV distance to the realised graph: model={g['tv_model']:.4f}, "
@@ -590,9 +596,10 @@ def plot_all(report: dict, outdir: str = './figures') -> Dict[str, go.Figure]:
                            error_y=_err(sizes, [report['size'][a]['size_ci'] for a in ok])))
     fig.add_trace(go.Scatter(x=[f'{a:g}' for a in ok], y=ok, mode='markers', name='nominal alpha',
                              marker=dict(color='black', symbol='line-ew-open', size=40, line=dict(width=2))))
-    fig.update_layout(title='Size: rejection rate on normal test windows (95% block-bootstrap CI)',
+    fig.update_layout(title='Empirical Size of the PreCrash Test Across Nominal Significance Levels'
+                            '<br><sup>Normal-regime test observations; 95% moving-block bootstrap intervals</sup>',
                       xaxis=dict(title='nominal alpha', type='category'), yaxis=dict(title='rejection rate'),
-                      width=600, height=420, **white)
+                      width=780, height=440, **white)
     _style(fig); fig.write_image(f'{outdir}/precrash_size.pdf'); figs['size'] = fig
 
     fig = go.Figure()
@@ -602,14 +609,18 @@ def plot_all(report: dict, outdir: str = './figures') -> Dict[str, go.Figure]:
         powers = [by_k[k]['power'] for k in ks]
         fig.add_trace(go.Bar(name=f'alpha={a:g}', x=[f't+{k}' for k in ks], y=powers,
                              error_y=_err(powers, [by_k[k]['power_ci'] for k in ks])))
-    fig.update_layout(title='Power: crash onset k steps ahead, from a normal state (95% CI over crash episodes)',
+    fig.update_layout(title='Empirical Power of the PreCrash Test Across Forecast Horizons'
+                            '<br><sup>Crash onsets k steps ahead from a normal state; 95% episode-bootstrap intervals</sup>',
                       barmode='group', xaxis=dict(title='horizon', type='category'),
-                      yaxis=dict(title='power', range=[0, 1.05]), width=700, height=420, **white)
+                      yaxis=dict(title='power', range=[0, 1.05]), width=820, height=440, **white)
     _style(fig); fig.write_image(f'{outdir}/precrash_power.pdf'); figs['power'] = fig
 
+    if 'forecast_content' not in report:
+        print(f"[plot_all] saved {len(figs)} figures to {outdir}/")
+        return figs
     fc = report['forecast_content']
-    fig = make_subplots(rows=1, cols=2, subplot_titles=['TV distance to the realised graph (lower is better)',
-                                                        'AUC of the statistic by horizon'])
+    fig = make_subplots(rows=1, cols=2, subplot_titles=['Total-Variation Distance to the Realised Graph',
+                                                        'Discriminatory Power  Across Forecast Horizons'])
     fig.add_trace(go.Bar(x=['model', 'persistence', 'climatology'], showlegend=False,
                          y=[fc['graph'][k] for k in ('tv_model', 'tv_persist', 'tv_clim')],
                          marker=dict(color=[_BLUE, _GREY, _GREY])), row=1, col=1)
@@ -621,20 +632,20 @@ def plot_all(report: dict, outdir: str = './figures') -> Dict[str, go.Figure]:
     fig.add_hline(y=0.5, line=dict(color='black', dash='dash'), row=1, col=2)
     fig.update_yaxes(range=[0, 1], row=1, col=2)
     fig.update_xaxes(type='category', row=1, col=2)
-    fig.update_layout(title='Forecast content: does the forecast beat the last observed graph?', barmode='group',
+    fig.update_layout(title='Predictive Content of the Graph Forecast Relative to the Persistence Benchmark', barmode='group',
                       width=950, height=420, **white)
     _style(fig); fig.write_image(f'{outdir}/precrash_forecast_content.pdf'); figs['forecast_content'] = fig
 
     Ms = list(report['mc_convergence'].keys())
     fig = go.Figure(go.Scatter(x=Ms, y=[report['mc_convergence'][M]['T_std_across_repeats'] for M in Ms],
                                mode='lines+markers', line=dict(color=_RED, width=2.5)))
-    fig.update_layout(title='MC convergence: sd of mean T across repeats vs. M', xaxis=dict(title='M'),
-                      width=600, height=420, **white)
+    fig.update_layout(title='Monte Carlo Dropout Convergence of the Forecast-Based Statistic', xaxis=dict(title='M'),
+                      width=720, height=420, **white)
     _style(fig); fig.write_image(f'{outdir}/precrash_mc_convergence.pdf'); figs['mc_convergence'] = fig
 
     a_mid = alphas[len(alphas) // 2]
     k_rob = report['robustness'][0]['horizon']
-    fig = make_subplots(rows=1, cols=2, subplot_titles=[f'size (nominal {a_mid:g})', f'power at t+{k_rob}'],
+    fig = make_subplots(rows=1, cols=2, subplot_titles=[f'Empirical Size (Nominal {a_mid:g})', f'Empirical Power at t+{k_rob}'],
                         horizontal_spacing=0.18)
     for c, key in enumerate(('size', 'power'), start=1):
         x, y, z = _robustness_matrix(report['robustness'], a_mid, key)
@@ -643,7 +654,8 @@ def plot_all(report: dict, outdir: str = './figures') -> Dict[str, go.Figure]:
                                  colorbar=dict(x=0.41 if c == 1 else 1.0, len=0.9)), row=1, col=c)
         fig.update_xaxes(title_text='MC dropout p', type='category', row=1, col=c)
         fig.update_yaxes(title_text='MC passes M', type='category', row=1, col=c)
-    fig.update_layout(title=f'Robustness to inference settings (alpha={a_mid:g}; benchmark re-estimated per cell)',
+    fig.update_layout(title=f'Sensitivity of Empirical Size and Power to Inference Settings (\u03b1 = {a_mid:g})'
+                            '<br><sup>Benchmark re-estimated in every cell</sup>',
                       width=950, height=420, **white)
     fig.write_image(f'{outdir}/precrash_robustness.pdf'); figs['robustness'] = fig
 
@@ -709,7 +721,7 @@ def plot_full_validation_report(report: dict, outdir: str = './figures',
         fig.add_annotation(text=label, xref='paper', yref='paper', x=1.0, xanchor='left',
                            y=(lo + hi) / 2, yanchor='middle', textangle=90, showarrow=False)
     _style(fig)
-    fig.update_layout(title='PreCrash Statistic -- Full Validation Report', showlegend=False,
+    fig.update_layout(title='Validation Summary of the PreCrash Test', showlegend=False,
                       width=max(560, 300 * n + 80), height=1500, paper_bgcolor='white', plot_bgcolor='white',
                       margin=dict(r=70, b=130),
                       coloraxis=dict(colorscale='Blues', cmin=0, cmax=1,
@@ -727,11 +739,9 @@ def plot_null_diagnostics(report: dict, outdir: str = './figures', null_distribu
     """
     "Statistical Diagnostics of the PreCrash Statistic Under the Null Hypothesis": empirical CDF
     of F_0 (T on held-out normal windows; report['empirical_null']) on top, and QQ plots of it
-    against Normal / Student-t / Chi-squared / Fisher (F) references below.
-
-    Normal and Student-t are fitted to the sample by maximum likelihood, so their theoretical
-    quantiles are on T's own scale. Chi-squared(chi2_df) and F(*f_dfs) are standard, unfitted
-    references (T takes negative values, so neither can be fitted to it).
+    against Normal and Student-t references below (both fitted to the sample by maximum likelihood,
+    so their theoretical quantiles are on T's own scale). chi2_df / f_dfs are unused, kept so
+    existing calls do not break.
     The test itself uses the empirical quantile of F_0 and assumes none of these shapes.
     """
     os.makedirs(outdir, exist_ok=True)
@@ -743,13 +753,12 @@ def plot_null_diagnostics(report: dict, outdir: str = './figures', null_distribu
     probs = (np.arange(1, n + 1) - 0.5) / n
     t_df, t_loc, t_scale = sp_stats.t.fit(T)
     panels = [('Normal', sp_stats.norm.ppf(probs, loc=T.mean(), scale=T.std(ddof=1))),
-              ('Student-t', sp_stats.t.ppf(probs, t_df, loc=t_loc, scale=t_scale)),
-              ('Chi-squared', sp_stats.chi2.ppf(probs, chi2_df)),
-              ('Fisher (F)', sp_stats.f.ppf(probs, *f_dfs))]
+              (f'Student-t ({t_df:.1f} d.f.)' if t_df < 200 else 'Student-t',
+               sp_stats.t.ppf(probs, t_df, loc=t_loc, scale=t_scale))]
 
-    fig = make_subplots(rows=2, cols=4, specs=[[{'colspan': 4}, None, None, None], [{}] * 4],
+    fig = make_subplots(rows=2, cols=2, specs=[[{'colspan': 2}, None], [{}] * 2],
                         subplot_titles=['Empirical CDF of \U0001d4af under H<sub>0</sub>'] + [p[0] for p in panels],
-                        vertical_spacing=0.14, horizontal_spacing=0.07)
+                        vertical_spacing=0.14, horizontal_spacing=0.1)
     fig.add_trace(go.Scatter(x=T, y=np.arange(1, n + 1) / n, mode='lines', line=dict(color=_BLUE, width=2.5)),
                   row=1, col=1)
     for a in report.get('settings', {}).get('alpha_levels', ()):
@@ -766,8 +775,8 @@ def plot_null_diagnostics(report: dict, outdir: str = './figures', null_distribu
     fig.update_yaxes(title_text='Empirical quantiles', row=2, col=1)
     fig.update_xaxes(showline=True, linecolor='black', showgrid=False, zeroline=False)
     fig.update_yaxes(showline=True, linecolor='black', showgrid=False, zeroline=False)
-    fig.update_layout(title='Statistical Diagnostics of the PreCrash Statistic Under the Null Hypothesis',
-                      showlegend=False, width=1400, height=750, paper_bgcolor='white', plot_bgcolor='white')
+    fig.update_layout(title='Empirical Null Distribution of the PreCrash Statistic and Distributional Diagnostics',
+                      showlegend=False, width=1000, height=800, paper_bgcolor='white', plot_bgcolor='white')
     path = os.path.join(outdir, filename)
     fig.write_image(path)
     print(f"[plot_null_diagnostics] saved {path}")

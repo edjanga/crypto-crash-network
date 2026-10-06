@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 import networkx as nx
 import torch
 from config import SYMBOLS, LABEL_AXIS_FONT_SIZE, WIDTH, HEIGHT, TITLE_FONT_SIZE, FEATURE_NAME_MAPPING, DATE_FORMAT
-from data_centre.DataProcessing import DataReader, add_drawdown_dummy
+from data_centre.DataProcessing import DataReader, add_drawdown_dummy, _kept_assets
 import argparse
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
@@ -20,27 +20,30 @@ import re
 
 
 def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_type: str, freq: str,
-                         drawdown_threshold: float) -> \
+                         crash_share: float, calibration_frac: float) -> \
         Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame, str]]:
-    annualised_scaling_factor = pd.to_timedelta('360D') // pd.to_timedelta('5min')
-    tmp_path = f'{target_path}/*/{start_date[:4]}/{eda_type}'
+    # annualisation of a variance measured over one bar of length `freq` (as in DataReader)
+    annualised_scaling_factor = pd.to_timedelta('360D') // pd.to_timedelta(freq)
     date_range = pd.date_range(start=start_date, end=end_date, inclusive='left')
-    tmp = pl.scan_parquet(source=[f'{tmp_path}/{date.strftime(DATE_FORMAT)}' for date in date_range])
     columns_mapping = {'rv': 'RV', 'vov': 'VoV'}
     paths = \
         [path for date in date_range for path in Path(target_path).glob(f'*/*/{eda_type}/{date.strftime(DATE_FORMAT)}')]
-    tmp = pl.scan_parquet(source=paths)
+    tmp = pl.scan_parquet(source=paths) if eda_type != 'perpetuals' else None
     if eda_type == 'spot':
         tmp = tmp.select(['timestamp', 'symbol', 'mid_price[0]']).rename({'symbol': 'underlying_name',
                                                                           'mid_price[0]': 'underlying_price'})
+        tmp = tmp.filter(_kept_assets())           # same assets as the network (see DataProcessing.EXCLUDED_ASSETS)
         tmp = tmp.with_columns(pl.col('underlying_name').str.replace('USDT', '/USDT').alias('underlying_name'))
         tmp = tmp.sort(['underlying_name', 'timestamp'])
         tmp = tmp.with_columns(pl.col('underlying_price').log().diff().over('underlying_name').alias('log_returns'))
         tmp = tmp.sort(['underlying_name', 'timestamp'])
-        tmp = tmp.group_by_dynamic(index_column='timestamp', every=freq, group_by='underlying_name')
+        # one-minute returns, as in DataReader: the realised variance of a bar is the sum of the squared
+        # one-minute returns inside it (aggregating to `freq` first would leave a single squared return per bar)
+        tmp = tmp.group_by_dynamic(index_column='timestamp', every='1m', group_by='underlying_name')
         tmp = tmp.agg(pl.col('log_returns').sum().alias('log_returns'))
-        drawdown = add_drawdown_dummy(df=tmp, freq=freq, threshold=drawdown_threshold)
-        drawdown = drawdown.select(['timestamp', 'drawdown', 'drawdown_dummy'])
+        # the crash state of the pipeline: volatility-scaled drawdown on hourly bars (returns an eager frame)
+        drawdown = add_drawdown_dummy(df=tmp, freq='1h', crash_share=crash_share, calibration_frac=calibration_frac)
+        drawdown = drawdown.lazy().select(['timestamp', 'drawdown', 'drawdown_dummy'])
         drawdown = drawdown.with_columns(pl.lit('').alias('underlying_name'))
         drawdown = drawdown.sort('underlying_name')
         drawdown = drawdown.group_by('underlying_name').agg([pl.sum('drawdown_dummy').alias('Total'),
@@ -91,7 +94,12 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
             svix = svix.with_columns(pl.lit('Options').alias('eda_type'))
             svix = svix.collect().to_pandas()
     elif eda_type == 'perpetuals':
-        tmp = pl.scan_parquet(source=paths)
+        # one scan per file, cast to one schema: open_interest is text on some days and a float on others
+        tmp = pl.concat([pl.scan_parquet(path).select(
+            ['timestamp', 'underlying_name'] + [pl.col(name).cast(pl.Float64, strict=False)
+                                                for name in ('underlying_price', 'price', 'open_interest')])
+            for path in paths], how='vertical_relaxed')
+        tmp = tmp.filter(_kept_assets())
         tmp = tmp.with_columns(pl.col('underlying_name').str.replace('USDT', '/USDT').alias('underlying_name'))
         columns_mapping.update({'perp_basis': 'Basis'})
         tmp = tmp.with_columns((pl.col('underlying_price').sub(pl.col('price'))).alias('perp_basis'))
@@ -152,12 +160,16 @@ def compute_eda_per_type(target_path: str, start_date: str, end_date: str, eda_t
     return tmp
 
 
-def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawdown_threshold: float) -> None:
+MARKETS = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT']
+
+
+def eda_table(target_path: str, start_date: str, end_date: str, freq: str, crash_share: float,
+              calibration_frac: float) -> None:
     eda_types = ['spot', 'options', 'perpetuals']
     eda_tables = []
     with ThreadPoolExecutor(max_workers=3) as executor:
         results = executor.map(lambda data_type: compute_eda_per_type(target_path, start_date, end_date, data_type,
-                                                                      freq, drawdown_threshold), eda_types)
+                                                                      freq, crash_share, calibration_frac), eda_types)
         for result in results:
             if isinstance(result, Tuple):
                 if result[-1] == 'spot':
@@ -165,7 +177,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
                     drawdown = drawdown.stack().reset_index([-2, -1])
                     drawdown = \
                         [drawdown.assign(underlying_name=f'{underlying_name.replace("USDT", "/USDT")}') for
-                         underlying_name in SYMBOLS]
+                         underlying_name in MARKETS]
                     drawdown = pd.concat(drawdown).reset_index()
                     drawdown = pd.pivot(drawdown, index=['eda_type', 'feature'], columns=['underlying_name', 'level_2'],
                                         values='')
@@ -174,7 +186,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
                     svix, _ = result
                     if svix is not None:
                         svix = [svix.assign(underlying_name=f'{underlying_name.replace("USDT", "/USDT")}') for
-                                underlying_name in SYMBOLS]
+                                underlying_name in MARKETS]
                         svix = pd.concat(svix)
                         result = pd.pivot(svix, index=['eda_type', 'feature'], columns=['underlying_name', 'level_2'],
                                           values='')
@@ -189,7 +201,7 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
                                                for d in ['1d', '1w', '1m']]])
     drawdown_idx = pd.MultiIndex.from_product([['Aggregated'], ['Drawdowns']])
     ############################################## Columns #############################################################
-    columns_idx = pd.MultiIndex.from_product([['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT'],
+    columns_idx = pd.MultiIndex.from_product([MARKETS,
                                               ['Total', 'Min', 'Mean', 'Max']])
     master_eda_table = \
         pd.concat([eda_table.loc[:, columns_idx] for eda_table in eda_tables if isinstance(eda_table, pd.DataFrame)])
@@ -200,10 +212,10 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
     master_eda_table.columns.names = ['', '']
 
     def eda_to_latex(master_eda_table: pd.DataFrame) -> str:
-        markets = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT']
+        markets = MARKETS
         market_features = {'Underlying': ['RV', 'VoV'], 'Perps': ['RV', 'VoV', 'Basis']}
         underlying_block_height = (master_eda_table.index.get_level_values(0) == 'Underlying').sum()
-        perps_block_height = (master_eda_table.index.get_level_values(0) == 'Pers').sum()
+        perps_block_height = (master_eda_table.index.get_level_values(0) == 'Perps').sum()
         market_block_height = underlying_block_height + perps_block_height
         latex = StringIO()
         latex.write(r'\begin{table}[H]' + '\n')
@@ -342,7 +354,8 @@ def eda_table(target_path: str, start_date: str, end_date: str, freq: str, drawd
     export_latex_table_to_txt(master_eda_table, 'tables/summary.txt')
 
 
-def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = 3, show_legend: bool = True):
+def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = None, show_legend: bool = True):
+    # top_k_edges_per_node=None draws every positive edge (with a noise floor: every edge that survives it)
     labels = te_matrix.index.tolist()
     G = nx.DiGraph()
     for node in labels:
@@ -356,7 +369,7 @@ def plot_transfer_entropy_network(te_matrix, top_k_edges_per_node: int = 3, show
     G_sparse = nx.DiGraph()
     G_sparse.add_nodes_from(G.nodes())
     for node in G.nodes():
-        strongest = sorted(G.out_edges(node, data='weight'), key=lambda e: -e[2])[:top_k_edges_per_node]
+        strongest = sorted(G.out_edges(node, data='weight'), key=lambda e: -e[2])[:top_k_edges_per_node or None]
         for u, v, w in strongest:
             G_sparse.add_edge(u, v, weight=w)
     G = G_sparse
@@ -473,29 +486,41 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Script handling the modelling and the training of our '
                                                  'market simulator and our RL agent.')
     parser.add_argument('--target_path', type=str, help='Target directory to read data from.', default='./data_centre')
-    parser.add_argument('--crash_date', help='Crash date to use to display network visually', default='2026-01-02',
+    parser.add_argument('--crash_date', help='Crash date to use to display network visually', default='2025-01-01',
                         type=str)
     parser.add_argument('--non_crash_date', help='Non crash date to use to display network visually',
-                        default='2026-01-05', type=str)
-    parser.add_argument('--start_date', help='Start date', default='2026-01-01', type=str)
-    parser.add_argument('--end_date', help='End date', default='2026-01-06', type=str)
-    parser.add_argument('--freq', help='Granularity to use for EDA', default='1h', type=str)
+                        default='2025-01-31', type=str)
+    parser.add_argument('--start_date', help='Start date', default='2025-01-01', type=str)
+    parser.add_argument('--end_date', help='End date', default='2026-01-01', type=str)
+    parser.add_argument('--freq', default='5m', type=str,
+                        help='Bar size of the series (5m = the bars the pipeline estimates its graphs on).')
     parser.add_argument('--eda_type', help='Type of EDA to generate', default='visuals', type=str)
-    parser.add_argument('--te_lags', help='Number of lags to use for computing TE', default=6, type=int)
-    parser.add_argument('--drawdown_threshold', help='Threshold to use to determine a drawdown', default=.33,
-                        type=float)
-    args = args = parser.parse_args()
+    parser.add_argument('--te_lags', help='Lag (in bars) of the transfer entropy', default=1, type=int)
+    parser.add_argument('--te_surrogates', default=20, type=int,
+                        help='Shuffles of the transfer-entropy noise floor (0 = raw transfer entropy).')
+    parser.add_argument('--crash_share', default=.1, type=float,
+                        help='Share of calibration bars in the crash state (same meaning as in main.py).')
+    parser.add_argument('--calibration_frac', default=.3, type=float,
+                        help='First share of the sample on which the crash threshold is set (main.py uses '
+                             '1 - oos_frac with walk-forward).')
+    args = parser.parse_args()
     if args.eda_type == 'table':
-        eda_table(args.target_path, args.start_date, args.end_date, args.freq, args.drawdown_threshold)
+        eda_table(args.target_path, args.start_date, args.end_date, args.freq, args.crash_share,
+                  args.calibration_frac)
     elif args.eda_type == 'visuals':
         svix_cols = {'rv': ['svix_1d', 'svix_30d', 'svix_7d'], 'vov': ['svix_1d_vov', 'svix_30d_vov', 'svix_7d_vov']}
-        data_reader_obj = DataReader(target_path=args.target_path, start_date='2026-01-01', end_date='2026-01-08',
-                                     freq=args.freq, drawdown_threshold=args.drawdown_threshold)
+        data_reader_obj = DataReader(target_path=args.target_path, start_date=args.start_date, end_date=args.end_date,
+                                     freq=args.freq, crash_share=args.crash_share,
+                                     calibration_frac=args.calibration_frac)
+        # crash state on hourly bars, as in the pipeline (the feature table stays on --freq)
+        label_reader_obj = data_reader_obj if pd.to_timedelta(args.freq) == pd.to_timedelta('1h') else \
+            DataReader(target_path=args.target_path, start_date=args.start_date, end_date=args.end_date, freq='1h',
+                       crash_share=args.crash_share, calibration_frac=args.calibration_frac)
         figure_title = {'rv': 'Realised Volatility', 'vov': 'Volatility-of-Volatility'}
         for col, uncertainty_type in enumerate(['rv', 'vov']):
-            fig = make_subplots(rows=2, cols=4, specs=[[{'colspan': 2}, None, {'colspan': 2}, None],
-                                                       [{'colspan': 2}, None, {'colspan': 2}, None]],
-                                # [{'colspan': 4, 'secondary_y': True}, None, None, None]],
+            fig = make_subplots(rows=3, cols=4, specs=[[{'colspan': 2}, None, {'colspan': 2}, None],
+                                                       [{'colspan': 2}, None, {'colspan': 2}, None],
+                                [{'colspan': 4, 'secondary_y': True}, None, None, None]],
                                 vertical_spacing=0.15, horizontal_spacing=0.04)
             data_reader_obj.uncertainty_type = uncertainty_type
             network_table = \
@@ -505,68 +530,69 @@ if __name__ == '__main__':
             network_table = pd.pivot(network_table, columns=['underlying_name', 'features'], values='values')
             market_features = \
                 network_table.loc[:, network_table.columns.get_level_values(1).isin(svix_cols[uncertainty_type])]
-            market_features = market_features.T.groupby(level=1).last().T
-            market_features.columns = pd.MultiIndex.from_product([[''], svix_cols[uncertainty_type]])
-            network_table = network_table.drop(level=1, columns=svix_cols[uncertainty_type])
-            network_table = pd.concat([market_features, network_table], axis=1)
+            if not market_features.empty:
+                market_features = market_features.T.groupby(level=1).last().T
+                market_features.columns = pd.MultiIndex.from_product([[''], svix_cols[uncertainty_type]])
+                network_table = network_table.drop(level=1, columns=svix_cols[uncertainty_type])
+                network_table = pd.concat([market_features, network_table], axis=1)
             network_table = network_table.ffill().bfill()
             ############################################################################################################
             # Spectral Radius Visualisation
             ############################################################################################################
-            # network_tensor = \
-            #     torch.from_numpy(
-            #         network_table.values.reshape((network_table.shape[0] // data_reader_obj.intraday_periods,
-            #                                       data_reader_obj.intraday_periods, network_table.shape[1])))
-            # network_tensor_centered = network_tensor - network_tensor.mean(dim=1, keepdim=True)
-            # std = torch.clamp(network_tensor.std(dim=1, keepdim=True, unbiased=True), min=1e-8)
-            # network_tensor_standardized = network_tensor_centered / std
-            # covariance = (network_tensor_centered.transpose(1, 2) @ network_tensor_centered / (
-            #             network_tensor_centered.shape[1] - 1))
-            # covariance_spectral_radius = torch.linalg.eigvalsh(covariance)[:, -1]
-            # covariance_spectral_radius = pd.Series(data=covariance_spectral_radius.detach().cpu().numpy(),
-            #                                        index=network_table.index.normalize().unique()).resample('7D').last()
-            # correlation = (network_tensor_standardized.transpose(1, 2) @ network_tensor_standardized / (
-            #             network_tensor_standardized.shape[1] - 1))
-            # correlation_spectral_radius = torch.linalg.eigvalsh(correlation)[:, -1]
-            # correlation_spectral_radius = \
-            #     pd.Series(data=correlation_spectral_radius.detach().cpu().numpy(),
-            #               index=network_table.index.normalize().unique()).resample('7D').last()
-            # fig.add_trace(go.Scatter(x=covariance_spectral_radius.index.to_pydatetime(),
-            #                          y=covariance_spectral_radius.values, name='Covariance<br>Spectral<br>Radius',
-            #                          mode='lines',
-            #                          line=dict(width=5), legend='legend2', showlegend=True), row=3, col=1,
-            #               secondary_y=False)
-            # fig.add_trace(go.Scatter(x=correlation_spectral_radius.index.to_pydatetime(),
-            #                          y=correlation_spectral_radius.values, name='Correlation<br>Spectral<br>Radius',
-            #                          mode='lines', line=dict(width=5), legend='legend3', showlegend=True), row=3, col=1,
-            #               secondary_y=True)
-            # fig.update_yaxes(title_text='Covariance Spectral Radius', row=3, col=1, secondary_y=False,
-            #                  title_font=dict(size=LABEL_AXIS_FONT_SIZE))
-            # fig.update_yaxes(title_text='Correlation Spectral Radius', row=3, col=1, secondary_y=True,
-            #                  title_font=dict(size=LABEL_AXIS_FONT_SIZE))
-            # fig.update_xaxes(tickangle=45, showline=True, linewidth=1.5, linecolor='black', mirror=False,
-            #                  showgrid=False, tickfont=dict(size=2 * LABEL_AXIS_FONT_SIZE), zeroline=False, row=3, col=1)
-            # fig.update_yaxes(showline=True, linewidth=1.5, linecolor='black', mirror=False, showgrid=False,
-            #                  showticklabels=True, row=3, col=1)
-            # fig.update_layout(legend2=dict(x=1.01, y=0.14, xanchor='left', yanchor='bottom', orientation='v',
-            #                                font=dict(size=LABEL_AXIS_FONT_SIZE)),
-            #                   legend3=dict(x=1.01, y=0.08, xanchor='left', yanchor='bottom', orientation='v',
-            #                                font=dict(size=LABEL_AXIS_FONT_SIZE)))
-            weekly_drawdown = data_reader_obj.drawdown.resample('7D').last()
+            network_tensor = \
+                torch.from_numpy(
+                    network_table.values.reshape((network_table.shape[0] // data_reader_obj.intraday_periods,
+                                                  data_reader_obj.intraday_periods, network_table.shape[1])))
+            network_tensor_centered = network_tensor - network_tensor.mean(dim=1, keepdim=True)
+            std = torch.clamp(network_tensor.std(dim=1, keepdim=True, unbiased=True), min=1e-8)
+            network_tensor_standardized = network_tensor_centered / std
+            covariance = (network_tensor_centered.transpose(1, 2) @ network_tensor_centered / (
+                        network_tensor_centered.shape[1] - 1))
+            covariance_spectral_radius = torch.linalg.eigvalsh(covariance)[:, -1]
+            covariance_spectral_radius = pd.Series(data=covariance_spectral_radius.detach().cpu().numpy(),
+                                                   index=network_table.index.normalize().unique())
+            correlation = (network_tensor_standardized.transpose(1, 2) @ network_tensor_standardized / (
+                        network_tensor_standardized.shape[1] - 1))
+            correlation_spectral_radius = torch.linalg.eigvalsh(correlation)[:, -1]
+            correlation_spectral_radius = \
+                pd.Series(data=correlation_spectral_radius.detach().cpu().numpy(),
+                          index=network_table.index.normalize().unique())      # one value per day
+            correlation_spectral_radius = correlation_spectral_radius.rolling(7, min_periods=1).mean()
+            fig.add_trace(go.Scatter(x=correlation_spectral_radius.index.to_pydatetime(),
+                                     y=correlation_spectral_radius.values, name='Correlation<br>Spectral<br>Radius<br>(7-day mean)',
+                                     mode='lines', line=dict(width=2.5), legend='legend3', showlegend=True), row=3, col=1,
+                          secondary_y=False)
+            fig.update_yaxes(title_text='Correlation Spectral Radius (7-Day Mean)', row=3, col=1, secondary_y=False,
+                             title_font=dict(size=LABEL_AXIS_FONT_SIZE))
+            fig.update_xaxes(tickangle=45, showline=True, linewidth=1.5, linecolor='black', mirror=False,
+                             showgrid=False, tickfont=dict(size=2 * LABEL_AXIS_FONT_SIZE), zeroline=False, row=3, col=1)
+            fig.update_yaxes(showline=True, linewidth=1.5, linecolor='black', mirror=False, showgrid=False,
+                             showticklabels=True, row=3, col=1)
+            fig.update_layout(legend3=dict(x=1.01, y=0.14, xanchor='left', yanchor='bottom', orientation='v',
+                                           font=dict(size=LABEL_AXIS_FONT_SIZE)))
+            # a day is shaded when the market was in the crash state during any of its hours
+            weekly_drawdown = label_reader_obj.drawdown['drawdown_dummy'].resample('1D').max().fillna(0)
             weekly_drawdown.index = weekly_drawdown.index.to_pydatetime()
-            weekly_drawdown = weekly_drawdown['drawdown_dummy']
             starts = weekly_drawdown.index[(weekly_drawdown == 1) & (weekly_drawdown.shift(1, fill_value=0) == 0)]
             ends = weekly_drawdown.index[(weekly_drawdown == 1) & (weekly_drawdown.shift(-1, fill_value=0) == 0)]
+            y_min, y_max = .9*correlation_spectral_radius.min(), 1.1*correlation_spectral_radius.max()
+            fig.update_yaxes(range=[y_min, y_max], row=3, col=1)
             for start, end in zip(starts, ends):
-                fig.add_vrect(x0=pd.Timestamp(start).to_pydatetime(),
+                fig.add_shape(type='rect', x0=pd.Timestamp(start).to_pydatetime(),
                               x1=(pd.Timestamp(end) + pd.Timedelta(days=1)).to_pydatetime(),
-                              fillcolor='green', opacity=0.15, line_width=0, layer='below', row=2, col=1)
+                              fillcolor='green', opacity=0.15, line_width=0, layer='below', row=3, col=1,
+                              xref='x5', yref='y5', y0=y_min, y1=y_max,
+                              exclude_empty_subplots=False)
             ############################################################################################################
             # Transfer Entropy Network and Partial Correlation Heatmap
             ############################################################################################################
             for row, date in enumerate([args.crash_date, args.non_crash_date]):
                 tmp_network_table = network_table.loc[network_table.index.normalize() == date, :]
-                transfer_entropy_table = transfer_entropy_matrix(tmp_network_table, lag=args.te_lags)
+                transfer_entropy_table = transfer_entropy_matrix(tmp_network_table, lag=args.te_lags,
+                                                                 n_surrogates=args.te_surrogates)
+                if not (transfer_entropy_table.to_numpy() > 0).any():
+                    print(f"[eda] WARNING: no transfer-entropy edge on {date} ({len(tmp_network_table)} bars). "
+                          f"With fewer than about 100 bars a day nothing is estimated; use --freq 5m.")
                 labels = transfer_entropy_table.index.tolist()
                 labels = ['/USDT<br>'.join(label.split("USDT_")) for label in labels]
                 labels = \
@@ -605,14 +631,17 @@ if __name__ == '__main__':
                                  ticklabelstandoff=6)
                 te_fig, annotations = plot_transfer_entropy_network(te_matrix=transfer_entropy_table,
                                                                     show_legend=True if row == 0 else False,
-                                                                    top_k_edges_per_node=2)
+                                                                    # every edge above the noise floor, as in the
+                                                                    # statistic; without a floor every pair has
+                                                                    # an edge, so only the two strongest are drawn
+                                                                    top_k_edges_per_node=None if args.te_surrogates
+                                                                    else 2)
                 for trace in te_fig.data:
                     fig.add_trace(trace, row=row + 1, col=1)
                 fig.update_xaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, row=row + 1,
                                  col=1)
                 fig.update_yaxes(showgrid=False, zeroline=False, showticklabels=False, showline=False, row=row + 1,
                                  col=1)
-                # , scaleanchor='x3',scaleratio=1,
                 add_subfig_annotations(fig, annotations, row=row + 1, col=1)
                 fig.update_layout(title=dict(text=(
                     f'Network Structure and Spectral-Radius Visualisation of {figure_title[uncertainty_type]}'),
