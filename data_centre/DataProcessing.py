@@ -21,9 +21,8 @@ def _kept_assets():
     for ticker in EXCLUDED_ASSETS:
         keep = keep & ~name.str.contains(ticker, literal=True)
     return keep
-import polars as pl
-import numpy as np
-import pandas as pd
+
+
 from config import REQUIRED_COLUMNS
 from typing import List
 
@@ -248,12 +247,22 @@ class DataReader:
         self._n_intraday_periods = pd.to_timedelta('1D') // pd.to_timedelta(self._freq)
         self._annualised_scaling_factor = pd.to_timedelta('360D') // pd.to_timedelta(self._freq)
         ######################################## Aggregated Spot Features ##############################################
-        self._spot_data = \
-            pl.scan_parquet(
-                source=[f'{target_path}/*/*/spot/{date.strftime(DATE_FORMAT)}' for date in self._date_range])
-        self._spot_data = \
-            self._spot_data.select(['timestamp', 'symbol', 'mid_price[0]']).rename({'symbol': 'underlying_name',
-                                                                                    'mid_price[0]': 'underlying_price'})
+        # The spot files do not all store the same column types (mid_price[0] is Float32 on some days and
+        # Float64 on others), which makes a single scan over all files panic. As for the perpetuals, each
+        # file is scanned on its own, reduced to the columns used below, cast to one schema and only then
+        # stacked.
+        spot_paths = [path
+                      for date in self._date_range
+                      for path in Path(self._target_path).glob(f'*/*/spot/{date.strftime(DATE_FORMAT)}')]
+        if len(spot_paths) == 0:
+            raise FileNotFoundError(f"No spot files found under {self._target_path} between {start_date} "
+                                    f"and {end_date}")
+        self._spot_data = pl.concat(
+            [_standardise_timestamp(pl.scan_parquet(path).select(
+                [pl.col('timestamp'),
+                 pl.col('symbol').cast(pl.Utf8).alias('underlying_name'),
+                 pl.col('mid_price[0]').cast(pl.Float64, strict=False).alias('underlying_price')]))
+             for path in spot_paths], how='vertical_relaxed')
         self._spot_data = self._spot_data.filter(_kept_assets())
         self._spot_data = self._spot_data.sort(['underlying_name', 'timestamp'])
         self._spot_data = self._spot_data.with_columns(
@@ -306,40 +315,26 @@ class DataReader:
                 self._perp_data.with_columns((pl.col('underlying_price').sub(pl.col('price'))).alias('perp_basis'))
             self._perp_data = \
                 self._perp_data.with_columns(pl.col('perp_basis')/(pl.col('underlying_price')).alias('perp_basis'))
-            # self._spot_data = self._spot_data.sort(['underlying_name', 'timestamp'])
-            self._perp_data = self._perp_data.with_columns(
-                [pl.col('open_interest').log().diff().over('underlying_name').alias('open_interest_change'),
-                 #pl.col('price').log().diff().over('underlying_name').alias('log_returns')
-                ])
+            # Open interest enters the network as its SIGNED log change over each bar,
+            #     open_interest_change_t = log OI(end of bar t) - log OI(end of bar t - 1),
+            # which separates positions being opened (> 0) from positions being closed or liquidated (< 0).
+            # Rows are sorted before any difference is taken, and a change is only computed between two
+            # consecutive bars: after a gap in the data it is left missing instead of spanning the gap.
             self._perp_data = self._perp_data.sort(['underlying_name', 'timestamp'])
-            self._perp_data = self._perp_data.drop_nulls(['open_interest_change']) #, 'log_returns'
+            self._perp_data = self._perp_data.filter(pl.col('open_interest') > 0)
             self._perp_data = \
                 self._perp_data.group_by_dynamic(index_column='timestamp', every=self._freq, closed='left',
                                                  label='left', group_by='underlying_name')
-            self._perp_data = \
-                self._perp_data.agg([(pl.col('open_interest_change') ** 2).sum().alias('open_interest_change_rv'),
-                                     (pl.col('open_interest_change') ** 4).sum().alias('open_interest_change_vov'),
-                                     #(pl.col('log_returns') ** 2).sum().alias('perps_rv'),
-                                     #(pl.col('log_returns') ** 4).sum().alias('perps_vov'),
-                                     (pl.col('perp_basis').mean()).alias('perp_basis')])
-            self._perp_data = self._perp_data.with_columns(
-                [(pl.col('open_interest_change_rv') * self._annualised_scaling_factor).alias('open_interest_change_rv'),
-                 (((2.0 / 3.0) * pl.col('open_interest_change_vov')).sqrt() *
-                  self._annualised_scaling_factor).alias('open_interest_change_vov')
-                 #(pl.col('perps_rv') * self._annualised_scaling_factor).alias('perps_rv'),
-                 #(((2.0 / 3.0) * pl.col('perps_vov')).sqrt() *
-                  #self._annualised_scaling_factor).alias('perps_vov')
-                 ]
-            )
+            self._perp_data = self._perp_data.agg([pl.col('open_interest').last().alias('open_interest'),
+                                                   pl.col('perp_basis').mean().alias('perp_basis')])
             self._perp_data = self._perp_data.sort(['underlying_name', 'timestamp'])
-            # self._perp_data = self._perp_data.group_by_dynamic(index_column='timestamp', every='1m').agg(
-            #     pl.col('open_interest_change').mean().alias('open_interest_change'))
-            # self._perp_data = self._perp_data.with_columns(['underlying_name', 'timestamp', 'open_interest'])
-            # self._perp_data = self._perp_data.sort(['timestamp'])
-            # self._perp_data = \
-            #     self._perp_data.group_by_dynamic(index_column='timestamp', every=self._freq,
-            #                                      closed='left', label='left').agg(pl.col('open_interest').sum())
-            # self._perp_data = self._perp_data.sort('timestamp')
+            consecutive = (pl.col('timestamp').diff().over('underlying_name')
+                           == pl.duration(milliseconds=int(pd.to_timedelta(self._freq).total_seconds() * 1000)))
+            self._perp_data = self._perp_data.with_columns(
+                pl.when(consecutive).then(pl.col('open_interest').log().diff().over('underlying_name'))
+                .otherwise(None).alias('open_interest_change'))
+            self._perp_data = self._perp_data.select(['timestamp', 'underlying_name', 'open_interest_change',
+                                                      'perp_basis'])
         ###################################### Individual Option Features ##############################################
         self._svix = None
         option_chain_paths = \
@@ -388,7 +383,9 @@ class DataReader:
         self._uncertainty_type = uncertainty_type
         common_cols = ['timestamp', 'underlying_name']
         if self._perp_data is not None:
-            common_cols.append('perp_basis')
+            # the perpetuals series are the same for every uncertainty type: signed change in open interest
+            # and basis; only the spot measure (realised variance or vol-of-vol) changes with the type
+            common_cols += ['open_interest_change', 'perp_basis']
         if self._svix is not None:
             svix_cols = [f"svix_{d}{ {'rv': '', 'vov': '_vov'}[uncertainty_type]}" for d in ['1d', '7d', '30d']]
             common_cols = common_cols + svix_cols
