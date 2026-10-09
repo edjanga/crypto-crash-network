@@ -57,6 +57,7 @@ from typing import Dict, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from NetworkAnalysisTools.DisplayNames import T_HTML, RHO_HTML
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, brier_score_loss
 from sklearn.pipeline import make_pipeline
@@ -396,7 +397,7 @@ def plot_incremental_value(report: dict, outdir: str = './figures') -> Dict[str,
 
     # Figure 1: Out-of-sample AUC comparison across forecast horizons
     fig = go.Figure()
-    for key, color, label in [('rho', _BLUE, 'rho only'), ('H', _RED, 'T only'), ('combined', _GREEN, 'rho + T')]:
+    for key, color, label in [('rho', _BLUE, RHO_HTML + ' only'), ('H', _RED, T_HTML + ' only'), ('combined', _GREEN, RHO_HTML + ' + ' + T_HTML)]:
         fig.add_trace(go.Bar(name=label, x=[f't+{h}' for h in valid_hs],
                              y=[report[h]['auc'][key] for h in valid_hs], marker=dict(color=color)))
     fig.add_hline(y=0.5, line=dict(color='black', dash='dash'), annotation=dict(text='chance'))
@@ -409,8 +410,8 @@ def plot_incremental_value(report: dict, outdir: str = './figures') -> Dict[str,
 
     # Figure 2: Incremental AUC (delta AUC) with moving-block bootstrap p-values
     fig = go.Figure()
-    for key, label in [('incremental_H_given_rho', 'T given rho'),
-                       ('incremental_H_given_rho_and_controls', 'T given rho + controls')]:
+    for key, label in [('incremental_H_given_rho', T_HTML + ' given ' + RHO_HTML),
+                       ('incremental_H_given_rho_and_controls', T_HTML + ' given ' + RHO_HTML + ' + controls')]:
         res = [report[h][key] for h in valid_hs]
         if not any(res):
             continue
@@ -421,7 +422,7 @@ def plot_incremental_value(report: dict, outdir: str = './figures') -> Dict[str,
                                          pattern=dict(shape='' if key == 'incremental_H_given_rho' else '/')),
                              text=[f'p={p:.3f}' if np.isfinite(p) else 'n/a' for p in pvals], textposition='outside'))
     fig.add_hline(y=0, line=dict(color='black', dash='dash'))
-    fig.update_layout(title='Marginal Out-of-Sample Predictive Contribution (ΔAUC) of the PreCrash Statistic<br>'
+    fig.update_layout(title='Marginal Out-of-Sample Predictive Contribution (ΔAUC) of ' + T_HTML + '<br>'
                             'Conditional on the Spectral Radius and Control Covariates'
                             '<br><sup>Green: p < 0.05 (paired block bootstrap); hatched: with control covariates</sup>',
                       barmode='group',

@@ -19,6 +19,7 @@ from NetworkAnalysisTools.IncrementalPredictiveValue import compute_spectral_rad
 from NetworkAnalysisTools.AblationLadder import run_ablation_ladder, print_ablation_summary, plot_ablation_ladder, \
     ROW_NAMES as ABLATION_ROW_NAMES, ROW_LABELS as ABLATION_ROW_LABELS
 from data_centre.DataProcessing import DataReader
+from NetworkAnalysisTools.DisplayNames import display, display_increment, T_HTML, RHO_HTML, T_TEXT, RHO_TEXT
 from NetworkAnalysisTools.SimulationStudy import run_simulation_study, write_simulation_report, plot_simulation, \
     save_results as save_simulation_results
 
@@ -152,19 +153,19 @@ def prepare_crash_labels(crash_labels: pd.Series, network_table: pd.DataFrame, v
 
 
 def write_precrash_report(results: dict, path: str) -> str:
-    """Writes the six validation checks of the PreCrash test to a Markdown file and returns its path."""
+    """Writes the six validation checks of the Crash test to a Markdown file and returns its path."""
     rep, inc, abl = results['precrash_report'], results.get('incremental_report'), results.get('ablation_report')
     st, fc = rep['settings'], rep.get('forecast_content')
     g = fc['graph'] if fc else None
     T, labels = rep['statistic']['T_mc_mean'], rep['statistic']['labels']
     ci = lambda c: f"[{c[0]:.3f}, {c[1]:.3f}]"
-    out = ["# PreCrash test -- validation report", "",
+    out = ["# Crash test -- validation report", "",
            "## Definition", "",
-           ("- Statistic: `T_t = H(G_t) - H_bar^N`, with `G_t` the information-flow graph observed at t (estimated "
+           ("- Statistic: `𝒯_t = H(G_t) - H_bar^N`, with `G_t` the information-flow graph observed at t (estimated "
             "on bars strictly before t) and `H_bar^N` the mean of that entropy over normal windows. No model enters "
             "the statistic; it is tested against the crash state one step later."
             if st.get('statistic_source') == 'observed' else
-            "- Statistic: `T_t = H(G_hat_{t+1}) - H_bar^N`, with `G_hat_{t+1}` the one-step-ahead forecast of the "
+            "- Statistic: `𝒯_t = H(G_hat_{t+1}) - H_bar^N`, with `G_hat_{t+1}` the one-step-ahead forecast of the "
             "information-flow graph and `H_bar^N` the mean forecast entropy over normal windows."),
            "- Graph entropy H is computed on " + ("every edge." if not st.get('entropy_top_k') else
                                                  f"each node's top {st['entropy_top_k']} outgoing edges."),
@@ -204,7 +205,7 @@ def write_precrash_report(results: dict, path: str) -> str:
             out.append(f"| {a:g} | t+{k} | n/a | n/a | n/a | {r['warning']} | | |" if 'warning' in r else
                        f"| {a:g} | t+{k} | {r['power']:.3f} | {ci(r['power_ci'])} | {r['false_positive_rate']:.3f} | "
                        f"{r['n_pre_crash']} | {r['n_episodes']} | {r['n_normal']} |")
-    out += ["", "AUC of T (threshold-free): " + ", ".join(f"t+{k}: {v:.3f}" for k, v in rep['power']['auc'].items())]
+    out += ["", "AUC of 𝒯 (threshold-free): " + ", ".join(f"t+{k}: {v:.3f}" for k, v in rep['power']['auc'].items())]
     if fc:
         out += ["",
                 "## 3. Forecast content", "",
@@ -218,9 +219,9 @@ def write_precrash_report(results: dict, path: str) -> str:
                  if fc.get('comparison_source') == 'forecast' else
                  f"- Correlation between T and the same statistic built on the persistence forecast: ")
                 + f"{fc['corr_T_vs_persistence_statistic']:.3f}.", "",
-                ("| horizon | AUC of T (observed graph) | AUC of the statistic on the model forecast |"
+                ("| horizon | AUC of 𝒯 (observed graph) | AUC of the statistic on the model forecast |"
                  if fc.get('comparison_source') == 'forecast' else
-                 "| horizon | AUC of T (forecast) | AUC of T (persistence) |"), "|---|---|---|"]
+                 "| horizon | AUC of 𝒯 (forecast) | AUC of 𝒯 (persistence) |"), "|---|---|---|"]
         out += [f"| t+{k} | {rep['power']['auc'][k]:.3f} | {v:.3f} |" for k, v in fc['persistence_statistic']['auc'].items()]
     out += ["", "## 4. Incremental value over the correlation spectral radius", ""]
     if not inc:
@@ -229,14 +230,14 @@ def write_precrash_report(results: dict, path: str) -> str:
         controls = next((r['controls'] for r in inc.values() if 'controls' in r), [])
         out += [f"Logistic models fitted on the training and validation blocks, scored on the whole test block. "
                 f"Controls: {', '.join(controls) if controls else 'none'}.", "",
-                "Out-of-sample AUC of the seven models built from the statistic T, the spectral radius rho and the "
+                "Out-of-sample AUC of the seven models built from the statistic 𝒯, the spectral radius ρ and the "
                 "market's current drawdown (each alone, every pair, all three):", "",
                 "PLACEHOLDER_FOLD_HEADER"]
         f = lambda x, key, fmt: format(x[key], fmt) if x else 'n/a'
         ok = {k: r for k, r in inc.items() if 'warning' not in r}
         models = [m for m in MODEL_LABELS if any(r['auc'].get(m) is not None for r in ok.values())]
         gains = [i for i in INCREMENTS if any((r.get('increments') or {}).get(f'{i[0]} | {i[1]}') for r in ok.values())]
-        out[-1:] = ["| horizon | " + " | ".join(MODEL_LABELS[m] for m in models) + " | scored on (onsets) |",
+        out[-1:] = ["| horizon | " + " | ".join(display(MODEL_LABELS[m], html=False) for m in models) + " | scored on (onsets) |",
                     "|---|" + "---|" * (len(models) + 1)]
         for k, r in inc.items():
             if 'warning' in r:
@@ -245,8 +246,8 @@ def write_precrash_report(results: dict, path: str) -> str:
             out.append(f"| t+{k} | " + " | ".join('n/a' if r['auc'].get(m) is None else f"{r['auc'][m]:.3f}"
                                                    for m in models) + f" | {r['n_test']} ({r['n_pos_test']}) |")
         out += ["", "Gain in AUC from adding one variable to a model that does not contain it (p-value in brackets). "
-                "The main test of the paper is the first column, T added to rho.", "",
-                "| horizon | " + " | ".join(f"{added} added to {given}" for added, given, _, _ in gains) + " |",
+                "The main test of the paper is the first column, 𝒯 added to ρ.", "",
+                "| horizon | " + " | ".join(display_increment(added, given, html=False) for added, given, _, _ in gains) + " |",
                 "|---|" + "---|" * len(gains)]
         for k, r in ok.items():
             cells = []
@@ -255,7 +256,7 @@ def write_precrash_report(results: dict, path: str) -> str:
                 cells.append(f"{d['mean_delta_auc']:+.3f} ({d['p_value_auc']:.3f})" if d else 'n/a')
             out.append(f"| t+{k} | " + " | ".join(cells) + " |")
         out += ["", "Further details per horizon: " + "; ".join(
-            f"t+{k}: coefficient on T {r['coef_combined']['T']:+.3f}, T added to rho + all controls "
+            f"t+{k}: coefficient on 𝒯 {r['coef_combined']['T']:+.3f}, 𝒯 added to ρ + all controls "
             f"{f(r['incremental_H_given_rho_and_controls'], 'mean_delta_auc', '+.3f')} "
             f"(p {f(r['incremental_H_given_rho_and_controls'], 'p_value_auc', '.3f')}), fitted on {r['n_fit']} windows "
             f"({r['n_pos_fit']} onsets)" for k, r in ok.items() if r.get('coef_combined')) + ".",
@@ -298,7 +299,7 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
                  crash_state: pd.DataFrame = None, split=None, window_bars: int = None, graph_freq: str = None,
                  te_surrogates: int = 0, statistic_source: str = 'forecast', verbose: bool = True) -> dict:
     """
-    Full analysis of the PreCrash test
+    Full analysis of the Crash test
 
         T_t = H(G_hat_{t+1}) - H_bar^N,   reject "normal regime" when T_t > F_0^{-1}(1 - alpha),
 
@@ -378,7 +379,7 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
     if make_plots:
         _plot_test_evaluation(network_model_obj, test_metrics, y_prob_test, y_true_test, figures_dir)
     ####################################################################################################################
-    ############     PRECRASH TEST: H_bar^N and F_0 on the validation block, checks 1-3 and 5-6 on the test block   #####
+    ############     Crash TEST: H_bar^N and F_0 on the validation block, checks 1-3 and 5-6 on the test block   #####
     ####################################################################################################################
     network_model_obj.fit_precrash_reference_graphs(n_samples=mc_samples, mc_dropout_p=mc_dropout_p)
     vkw = dict(mc_dropout_p_grid=(None, 0.1, 0.2, 0.3, 0.4), n_samples_grid=(15, 30, 50, 100),
@@ -406,7 +407,6 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
     # centred the same way in every block. The test block uses the SAME T values as the checks above
     # (MC dropout is stochastic, so recomputing would give a slightly different statistic).
     train_loader, val_loader = network_model_obj.tgnn_train_loader, network_model_obj.tgnn_val_loader
-
     def controls_for(loader):
         Z = compute_network_controls_per_window(loader)
         if crash_state is not None:
@@ -525,7 +525,7 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
     ci = lambda c: f"[{c[0]:.3f}, {c[1]:.3f}]"
     num = lambda x, fmt='.3f': 'n/a' if x is None or not np.isfinite(x) else format(x, fmt)
     labels = pooled['labels']
-    out = ["# PreCrash test -- walk-forward (expanding-window) report", "",
+    out = ["# Crash test -- walk-forward (expanding-window) report", "",
            "## Design", "",
            f"- {settings['n_folds']} folds. The last {settings['oos_frac']:.0%} of the samples is cut into "
            f"{settings['n_folds']} consecutive test blocks.",
@@ -537,8 +537,8 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
            f"- A purge gap of {settings['embargo']} samples is dropped before every validation and test block.",
            "- Pooled results concatenate the test blocks of all folds in time order; no window is used twice.", "",
            "## Folds", "",
-           "| fold | train | val | test | test period | pre-crash windows | onsets t+1 | AUC of T t+1 | "
-           "AUC of rho t+1 | AUC of the TGNN t+1 | baseline AUC |",
+           "| fold | train | val | test | test period | pre-crash windows | onsets t+1 | AUC of 𝒯 t+1 | "
+           "AUC of ρ t+1 | AUC of the TGNN t+1 | baseline AUC |",
            "|---|---|---|---|---|---|---|---|---|---|---|"]
     for f in folds:
         k1 = next(iter(f['precrash_report']['horizon_targets']))
@@ -564,13 +564,13 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
             out.append(f"| {a:g} | t+{k} | n/a | n/a | n/a | {r['warning']} | |" if 'warning' in r else
                        f"| {a:g} | t+{k} | {r['power']:.3f} | {ci(r['power_ci'])} | {r['false_positive_rate']:.3f} | "
                        f"{r['n_pre_crash']} | {r['n_episodes']} |")
-    out += ["", "AUC of T (threshold-free): " + ", ".join(f"t+{k}: {num(v)}" for k, v in pooled['power']['auc'].items())]
+    out += ["", "AUC of 𝒯 (threshold-free): " + ", ".join(f"t+{k}: {num(v)}" for k, v in pooled['power']['auc'].items())]
     null_T = np.asarray(pooled['benchmark']['T'], dtype=float)
     null_T = null_T[(np.asarray(pooled['labels']) == 0) & np.isfinite(null_T)]
     if len(null_T) > 3:
         z = (null_T - null_T.mean()) / null_T.std()
         qs = np.quantile(null_T, [0.01, 0.05, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99])
-        out += ["", "### Empirical distribution of T under the null (normal out-of-sample windows, all folds)", "",
+        out += ["", "### Empirical distribution of 𝒯 under the null (normal out-of-sample windows, all folds)", "",
                 "| n | mean | sd | skewness | excess kurtosis | 1% | 5% | 25% | median | 75% | 90% | 95% | 99% |",
                 "|---|" + "---|" * 12,
                 f"| {len(null_T)} | {null_T.mean():+.4f} | {null_T.std(ddof=1):.4f} | {np.mean(z ** 3):+.2f} | "
@@ -578,28 +578,28 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
                 "Each value is centred on its own rolling benchmark. The 90%, 95% and 99% quantiles are the pooled "
                 "counterparts of the critical values; the test itself uses the quantile of each date's own reference "
                 "set. See walk_forward_null_diagnostics.pdf."]
-    rivals = [(m, MODEL_LABELS[m]) for m in ('rho', 'fc', 'vol')
+    rivals = [(m, display(MODEL_LABELS[m], html=False)) for m in ('rho', 'fc', 'vol')
               if any(r['auc'].get(m) is not None for r in pooled['incremental'].values() if 'warning' not in r)]
     if rivals:
-        gain = lambda r, name: (lambda d: 'n/a' if not d else f"{d['mean_delta_auc']:+.3f} ({d['p_value_auc']:.3f})")(
-            r['increments'].get(f'T | {name}'))
-        out += ["", "### Headline: T against its competitors", "",
-                "Out-of-sample AUC of each variable alone, and the gain in AUC from adding T to it (p-value in "
+        gain = lambda r, m: (lambda d: 'n/a' if not d else f"{d['mean_delta_auc']:+.3f} ({d['p_value_auc']:.3f})")(
+            r['increments'].get(f'T | {MODEL_LABELS[m]}'))
+        out += ["", "### Headline: 𝒯 against its competitors", "",
+                "Out-of-sample AUC of each variable alone, and the gain in AUC from adding 𝒯 to it (p-value in "
                 "brackets). \"TGNN\" is the crash probability at t+1 predicted by the neural network.", "",
-                "| horizon | T | " + " | ".join(label for _, label in rivals) + " | "
-                + " | ".join(f"T added to {label}" for _, label in rivals) + " |", "|---|---|" + "---|" * (2 * len(rivals))]
+                "| horizon | 𝒯 | " + " | ".join(label for _, label in rivals) + " | "
+                + " | ".join(f"𝒯 added to {label}" for _, label in rivals) + " |", "|---|---|" + "---|" * (2 * len(rivals))]
         for k, r in pooled['incremental'].items():
             if 'warning' not in r:
                 out.append(f"| t+{k} | {num(r['auc'].get('H'))} | " + " | ".join(num(r['auc'].get(m)) for m, _ in rivals)
-                           + " | " + " | ".join(gain(r, label) for _, label in rivals) + " |")
+                           + " | " + " | ".join(gain(r, m) for m, _ in rivals) + " |")
     out += ["", "### 3. Incremental value over the correlation spectral radius", "",
-            "Out-of-sample AUC of the seven models built from the statistic T, the spectral radius rho and the "
+            "Out-of-sample AUC of the seven models built from the statistic 𝒯, the spectral radius ρ and the "
             "market's current drawdown (each alone, every pair, all three):", "",
             "PLACEHOLDER_POOLED_HEADER"]
     ok_p = [r for r in pooled['incremental'].values() if 'warning' not in r]
     models = [m for m in MODEL_LABELS if any(r['auc'].get(m) is not None for r in ok_p)]
     gains = [i for i in INCREMENTS if any(r['increments'].get(f'{i[0]} | {i[1]}') for r in ok_p)]
-    out[-1:] = ["| horizon | " + " | ".join(MODEL_LABELS[m] for m in models) + " | scored on (onsets) | folds used |",
+    out[-1:] = ["| horizon | " + " | ".join(display(MODEL_LABELS[m], html=False) for m in models) + " | scored on (onsets) | folds used |",
                 "|---|" + "---|" * (len(models) + 2)]
     for k, r in pooled['incremental'].items():
         if 'warning' in r:
@@ -608,9 +608,9 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
         out.append(f"| t+{k} | " + " | ".join(num(r['auc'].get(m)) for m in models)
                    + f" | {r['n_test']} ({r['n_pos_test']}) | {r['n_folds_used']} |")
     out += ["", "### 4. Gain in AUC from adding one variable to a model that does not contain it", "",
-            "p-value in brackets. The main test of the paper is the first column, T added to rho.", "",
-            "| horizon | " + " | ".join(f"{added} added to {given}" for added, given, _, _ in gains)
-            + " | T added to rho + all controls |", "|---|" + "---|" * (len(gains) + 1)]
+            "p-value in brackets. The main test of the paper is the first column, 𝒯 added to ρ.", "",
+            "| horizon | " + " | ".join(display_increment(added, given, html=False) for added, given, _, _ in gains)
+            + " | 𝒯 added to ρ + all controls |", "|---|" + "---|" * (len(gains) + 1)]
     cell = lambda d: f"{num(d['mean_delta_auc'], '+.3f')} ({num(d['p_value_auc'])})" if d else 'n/a'
     for k, r in pooled['incremental'].items():
         if 'warning' in r:
@@ -639,7 +639,9 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
 # Walk-forward: saved summary and pooled figures
 # ======================================================================================================================
 # One colour per variable, the same in every figure (validated for colour-blind separation); text stays in ink.
-WF_COLOURS = {'T': '#2a78d6', 'rho': '#eb6834', 'drawdown': '#1baf7a', 'volatility': '#4a3aa7', 'TGNN': '#c2388b'}
+# WF_COLOURS = {'T': '#2a78d6', 'rho': '#eb6834', 'drawdown': '#1baf7a', 'volatility': '#4a3aa7', 'TGNN': '#c2388b'}
+WF_COLOURS = {'T': '#2a78d6', 'rho': '#eb6834', 'TGNN': '#c2388b', 'T + rho': '#1baf7a',
+              'T + TGNN': '#4a3aa7'}
 WF_INK, WF_MUTED, WF_GRID = '#0b0b0b', '#52514e', '#e6e5e0'
 
 
@@ -662,7 +664,7 @@ def walk_forward_summary(folds: list, pooled: dict, settings: dict) -> dict:
             'auc_T': {str(k): num(v) for k, v in f['precrash_report']['power']['auc'].items()},
             'auc_rho': {str(k): num(inc.get(k, {}).get('auc', {}).get('rho')) for k in horizons},
             'auc_TGNN': {str(k): num(inc.get(k, {}).get('auc', {}).get('fc')) for k in horizons},
-            'auc_volatility': {str(k): num(inc.get(k, {}).get('auc', {}).get('vol')) for k in horizons},
+            #'auc_volatility': {str(k): num(inc.get(k, {}).get('auc', {}).get('vol')) for k in horizons},
             'onsets': {str(k): int(np.sum(t['eligible'] & (t['y'] == 1)))
                        for k, t in f['precrash_report']['horizon_targets'].items()}})
     for a, r in pooled['size'].items():
@@ -720,18 +722,19 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
     if rows:
         alphas, sizes = [a for a, _ in rows], [r['size'] for _, r in rows]
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=alphas, y=[float(a) for a in alphas], mode='markers', name='nominal level',
-                                 marker=dict(symbol='line-ew-open', size=44, color=WF_INK, line=dict(width=2, color=WF_INK))))
-        fig.add_trace(go.Scatter(x=alphas, y=sizes, mode='markers+text', name='empirical size (95% interval)',
+        fig.add_trace(go.Scatter(x=alphas, y=[float(a) for a in alphas], mode='markers', name='Nominal level',
+                                 marker=dict(symbol='line-ew-open', size=44, color=WF_INK,
+                                             line=dict(width=2, color=WF_INK))))
+        fig.add_trace(go.Scatter(x=alphas, y=sizes, mode='markers+text', name='Empirical size (95% interval)',
                                  marker=dict(size=11, color=WF_COLOURS['T']), error_y=err(sizes, [r['ci'] for _, r in rows]),
                                  text=[f'{s:.3f}' for s in sizes], textposition='middle right',
                                  textfont=dict(color=WF_INK)))
-        fig.update_layout(title='Empirical Size of the PreCrash Test Across Nominal Significance Levels'
-                                '<br><sup>Pooled out-of-sample normal-regime observations; 95% moving-block bootstrap intervals</sup>',
-                          xaxis=dict(title='nominal level', type='category'),
-                          yaxis=dict(title='rejection rate', rangemode='tozero'), width=780, height=480)
+        fig.update_layout(title='Empirical Size of &#x1D4AF; Across Nominal Significance Levels'
+                                '<br><sup>Pooled out-of-sample normal-regime observations '
+                                '(95% moving-block bootstrap intervals)</sup>',
+                          xaxis=dict(title='Nominal level', type='category'),
+                          yaxis=dict(title='Rejection rate', rangemode='tozero'), width=780, height=480)
         finish(fig, 'walk_forward_size.pdf')
-
     # ---- 2. power by horizon, one panel per level --------------------------------------------------------------
     levels = list(summary['power'])
     fig = make_subplots(rows=1, cols=len(levels), shared_yaxes=True, horizontal_spacing=0.04,
@@ -741,57 +744,58 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
         r = [summary['power'][a][k] for k in ok]
         x = [f't+{k}' for k in ok]
         fig.add_trace(go.Scatter(x=x, y=[v['false_positive_rate'] for v in r], mode='lines+markers',
-                                 name='false-alarm rate (normal windows)', showlegend=c == 1, legendgroup='fpr',
+                                 name='False-Alarm Rate (Normal Windows)', showlegend=c == 1, legendgroup='fpr',
                                  line=dict(color=WF_MUTED, width=2, dash='dash'),
                                  marker=dict(size=8, symbol='square', color=WF_MUTED)), row=1, col=c)
         fig.add_trace(go.Scatter(x=x, y=[v['power'] for v in r], mode='lines+markers',
-                                 name='power (crash onsets; 95% interval over episodes)', showlegend=c == 1,
+                                 name='Power (crash onsets; 95% interval over episodes)', showlegend=c == 1,
                                  legendgroup='power', line=dict(color=WF_COLOURS['T'], width=2),
                                  marker=dict(size=9, color=WF_COLOURS['T']),
                                  error_y=err([v['power'] for v in r], [v['ci'] for v in r])), row=1, col=c)
-        fig.update_xaxes(type='category', title_text='horizon (hours ahead)', row=1, col=c)
-    fig.update_yaxes(title_text='rejection rate', rangemode='tozero', row=1, col=1)
-    fig.update_layout(title='Empirical Power and False-Positive Rate of the PreCrash Test Across Forecast Horizons'
-                            '<br><sup>Pooled out-of-sample observations; 95% episode-bootstrap intervals</sup>', width=max(330 * len(levels) + 80, 860), height=490)
+        fig.update_xaxes(type='category', title_text='Horizon (hours ahead)', row=1, col=c)
+    fig.update_yaxes(title_text='Rejection rate', rangemode='tozero', row=1, col=1)
+    fig.update_layout(title='Empirical Power and False-Positive Rate of &#x1D4AF; Across Forecast Horizons'
+                            '<br><sup>Pooled out-of-sample observations; 95% episode-bootstrap intervals</sup>',
+                      width=max(330 * len(levels) + 80, 860), height=490)
     finish(fig, 'walk_forward_power.pdf')
-
-    # ---- 3. the seven models -----------------------------------------------------------------------------------
     inc = {k: summary['incremental'].get(k) for k in horizons if summary['incremental'].get(k)}
     if inc:
         models = [m for m in MODEL_LABELS.values() if any(r['auc'].get(m) is not None for r in inc.values())]
-        colour = lambda m: WF_COLOURS.get(m, WF_INK)             # single-variable models wear their variable's colour
+        colour = lambda m: WF_COLOURS.get(m, WF_INK)
         fig = make_subplots(rows=1, cols=len(inc), shared_yaxes=True, horizontal_spacing=0.03,
                             subplot_titles=[f't+{k}' for k in inc])
+        # the figures show the competitors of the statistic: volatility and the drawdown stay in the tables only
+        shown_models = [m for m in models if 'volatility' not in m and 'drawdown' not in m]
         for c, (k, r) in enumerate(inc.items(), start=1):
-            vals = [r['auc'][m] for m in models]
-            fig.add_trace(go.Scatter(x=vals, y=models, mode='markers+text', showlegend=False,
-                                     marker=dict(size=11, color=[colour(m) for m in models]),
-                                     text=['' if v is None else f'{v:.2f}' for v in vals], textposition='middle right',
+            vals = [r['auc'][m] for m in shown_models]
+            fig.add_trace(go.Scatter(x=vals, y=[display(m) for m in shown_models], mode='markers+text',
+                                     showlegend=False, marker=dict(size=11, color=[colour(m) for m in shown_models]),
+                                     text=['' if v is None else f'{v: .2f}' for v in vals], textposition='middle right',
                                      textfont=dict(color=WF_INK, size=11)), row=1, col=c)
             fig.add_vline(x=0.5, line=dict(color=WF_MUTED, width=1, dash='dash'), row=1, col=c)
             fig.update_xaxes(range=[0.38, 1.08], tickvals=[0.5, 0.75, 1.0], title_text='AUC', row=1, col=c)
         fig.update_yaxes(autorange='reversed', showgrid=False)
-        fig.update_layout(title='Out-of-Sample Discriminatory Power  of Competing Crash Predictors Across Forecast Horizons'
-                                '<br><sup>Dashed line: no discriminatory power (AUC = 0.5)</sup>',
+        fig.update_layout(title='Out-of-Sample Discriminatory Power of Competing Crash Predictors Across '
+                                'Forecast Horizons<br><sup>Dashed line: no discriminatory power (AUC = 0.5)</sup>',
                           width=max(250 * len(inc) + 170, 980), height=450)
         finish(fig, 'walk_forward_models.pdf', legend=False)
-
         # ---- 4. gains: one panel per variable added ------------------------------------------------------------
         have = lambda added, given: any((r['increments'].get(f'{added} | {given}') or {}).get('delta_auc') is not None
                                         for r in inc.values())
-        shown = [i for i in INCREMENTS if have(i[0], i[1])]
-        added_vars = [v for v in ('T', 'rho', 'drawdown', 'volatility', 'TGNN') if any(i[0] == v for i in shown)]
+        shown = [i for i in INCREMENTS if have(i[0], i[1]) and not any(
+            word in i[0] or word in i[1] for word in ('volatility', 'drawdown'))]
+        added_vars = [v for v in ('T', 'rho', 'TGNN') if any(i[0] == v for i in shown)]
         dashes = ['solid', 'dash', 'dot', 'dashdot', 'longdash']
-        # each panel has its own y-scale (the drawdown's gains are an order of magnitude larger than the others)
-        fig = make_subplots(rows=1, cols=len(added_vars), shared_yaxes=False, horizontal_spacing=0.06,
-                            subplot_titles=[f'Contribution of {v}' for v in added_vars])
+        fig = make_subplots(rows=1, cols=max(len(added_vars), 1), shared_yaxes=False, horizontal_spacing=0.06,
+                            subplot_titles=[f'Contribution of {display(v)}' for v in added_vars])
         for c, v in enumerate(added_vars, start=1):
             for dash, (added, given, _, _) in zip(dashes, [i for i in shown if i[0] == v]):
                 res = [inc[k]['increments'].get(f'{added} | {given}') for k in inc]
                 y = [None if d is None else d['delta_auc'] for d in res]
-                sig = [d is not None and d['p'] is not None and d['p'] < 0.05 for d in res]
+                sig = [d is not None and d.get('p') is not None and np.isfinite(d['p']) and d['p'] < 0.05
+                       for d in res]
                 fig.add_trace(go.Scatter(
-                    x=[None], y=[None], mode='lines', name=f'{added} added to {given}',      # legend entry: line only
+                    x=[None], y=[None], mode='lines', name=display_increment(added, given),   # legend entry: line only
                     line=dict(color=WF_COLOURS[v], width=2, dash=dash)), row=1, col=c)
                 fig.add_trace(go.Scatter(
                     x=[f't+{k}' for k in inc], y=y, mode='lines+markers', showlegend=False,
@@ -799,36 +803,36 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
                     marker=dict(size=10, color=[WF_COLOURS[v] if s else 'white' for s in sig],
                                 line=dict(color=WF_COLOURS[v], width=2))), row=1, col=c)
             fig.add_hline(y=0, line=dict(color=WF_MUTED, width=1), row=1, col=c)
-            fig.update_xaxes(type='category', title_text='horizon (hours ahead)', row=1, col=c)
-        fig.update_yaxes(title_text='gain in AUC', row=1, col=1)
-        fig.update_layout(title='Marginal Out-of-Sample Predictive Contribution (\u0394AUC) of Each Predictor Across Forecast Horizons'
-                                '<br><sup>Filled marker: p < 0.05 (paired block bootstrap); open marker: not significant. '
-                                'Vertical scales differ across panels.</sup>',
-                          width=370 * len(added_vars) + 10, height=560)
+            fig.update_xaxes(type='category', title_text='Horizon (hours ahead)', row=1, col=c)
+        fig.update_yaxes(title_text='Gain in AUC', row=1, col=1)
+        fig.update_layout(title='Marginal Out-of-Sample Predictive Contribution of Each Predictor Across '
+                                'Forecast Horizons<br><sup>Filled marker: p < 0.05 (paired block bootstrap); '
+                                'open marker: not significant.</sup>',
+                          width=370 * max(len(added_vars), 1) + 10, height=560)
         finish(fig, 'walk_forward_gains.pdf')
         fig.update_layout(legend=dict(orientation='h', yanchor='bottom', y=-0.46, x=0, entrywidthmode='fraction',
-                                      entrywidth=(0.19 if len(added_vars) > 4 else 0.245) if len(added_vars) > 3 else 0.33))
+                                      entrywidth=(0.19 if len(added_vars) > 4 else 0.245)
+                                      if len(added_vars) > 3 else 0.33))
         fig.write_image(os.path.join(outdir, 'walk_forward_gains.pdf'))
-
     # ---- 5. by fold ----------------------------------------------------------------------------------------------
     k1 = horizons[0]
     labels = [f"{f['test_start'][:7]}<br>fold {f['fold']}" for f in summary['folds']]
     fig = go.Figure()
     series = {name: [(f.get(key) or {}).get(k1) for f in summary['folds']]
-              for name, key in (('T', 'auc_T'), ('rho', 'auc_rho'), ('TGNN', 'auc_TGNN'), ('volatility', 'auc_volatility'))}
+              for name, key in (('T', 'auc_T'), ('rho', 'auc_rho'), ('TGNN', 'auc_TGNN'))}
+    # ('volatility', 'auc_volatility')
     series = {name: y for name, y in series.items() if any(v is not None for v in y)}
     for name, y in series.items():
-        # value labels on the statistic only; the competitors are read against the axis
         fig.add_trace(go.Scatter(x=labels, y=y, mode='lines+markers+text' if name == 'T' else 'lines+markers',
-                                 name=f'{name} alone',
+                                 name=f'{display(name)} alone',
                                  line=dict(color=WF_COLOURS[name], width=3 if name == 'T' else 2),
                                  marker=dict(size=9, color=WF_COLOURS[name]),
                                  text=['' if v is None else f'{v:.2f}' for v in y], textposition='top center',
                                  textfont=dict(color=WF_INK, size=11)))
     fig.add_hline(y=0.5, line=dict(color=WF_MUTED, width=1, dash='dash'))
-    fig.update_layout(title=f'Temporal Stability of Out-of-Sample Discriminatory Power  Across Test Blocks, Horizon t+{k1}'
-                            '<br><sup>Dashed line: no discriminatory power (AUC = 0.5)</sup>',
-                      xaxis=dict(title='test block (start month)', type='category'),
+    fig.update_layout(title=f'Temporal Stability of Out-of-Sample Discriminatory Power Across Test Blocks over '
+                            f'Horizon t+{k1}<br><sup>Dashed line: no discriminatory power (AUC = 0.5)</sup>',
+                      xaxis=dict(title='Test block (start month)', type='category'),
                       yaxis=dict(title='AUC', range=[0.2, 1.0]), width=max(140 * len(labels) + 220, 960), height=490)
     finish(fig, 'walk_forward_by_fold.pdf')
 
@@ -1019,18 +1023,15 @@ def build_inputs(args, cache_dir: str = None) -> dict:
     cache_name = 'glasso_fits.pkl' if default_graphs or not (args.graph_freq or args.window_hours) else \
         f"glasso_fits_{args.freq}_{args.graph_freq or args.freq}_{window_bars}bars.pkl"
     common = dict(network_table=network_table, crash_labels=crash_labels,
-                 intraday_period=bars_per_day, start_date=args.start_date,
-                 end_date=args.end_date, L=args.L, cpu_count=args.cpu_count, val_frac=args.val_frac,
-                 horizons_steps=tuple(args.horizons_steps),
-                 alpha_levels=tuple(args.alpha_levels), make_plots=not args.no_plots, figures_dir=figures_dir,
-                 glasso_cache_path=None if args.no_glasso_cache else os.path.join(cache_dir, cache_name),
-                 window_bars=window_bars, graph_freq=args.graph_freq, te_surrogates=args.te_surrogates,
-                 statistic_source='observed',
-                 entropy_top_k=args.entropy_top_k,
-                 benchmark_window=int(round(args.benchmark_window_days * graphs_per_day)) or None,
-                 # observable at each bar: the current scaled drawdown (control) and the index's realised
-                 # volatility over the last day (competitor) in the incremental-value test
-                 crash_state=label_reader_obj.drawdown[['scaled_drawdown', 'realised_volatility']])
+                  intraday_period=bars_per_day, start_date=args.start_date,
+                  end_date=args.end_date, L=args.L, cpu_count=args.cpu_count, val_frac=args.val_frac,
+                  horizons_steps=tuple(args.horizons_steps),
+                  alpha_levels=tuple(args.alpha_levels), make_plots=not args.no_plots, figures_dir=figures_dir,
+                  glasso_cache_path=None if args.no_glasso_cache else os.path.join(cache_dir, cache_name),
+                  window_bars=window_bars, graph_freq=args.graph_freq, te_surrogates=args.te_surrogates,
+                  statistic_source='observed', entropy_top_k=args.entropy_top_k,
+                  benchmark_window=int(round(args.benchmark_window_days * graphs_per_day)) or None,
+                  crash_state=label_reader_obj.drawdown[['scaled_drawdown', 'realised_volatility']])
     return common
 
 
@@ -1064,7 +1065,7 @@ def robustness_row(name: str, summary: dict) -> dict:
 
 def write_robustness_report(rows: list, path: str) -> str:
     f = lambda x, s='.3f': 'n/a' if x is None else format(x, s)
-    lines = ["# PreCrash test -- robustness to the design choices", "",
+    lines = ["# Crash test -- robustness to the design choices", "",
              "Each row repeats the full walk-forward evaluation with ONE setting changed from the baseline. Every "
              "row that was run is reported.", "",
              "## Size at the 5% level", "", "| variant | test windows | size | 95% CI |", "|---|---|---|---|"]
@@ -1074,8 +1075,8 @@ def write_robustness_report(rows: list, path: str) -> str:
                      + (f"[{f(ci[0])}, {f(ci[1])}]" if ci else 'n/a') + " |")
     for k in rows[0]['by_horizon']:
         lines += ["", f"## Horizon t+{k}", "",
-                  "| variant | crash episodes | power at 10% | false-positive rate | AUC of T | AUC of rho | "
-                  "gain of T added to rho | p-value |", "|---|---|---|---|---|---|---|---|"]
+                  "| variant | crash episodes | power at 10% | false-positive rate | AUC of 𝒯 | AUC of ρ | "
+                  "gain of 𝒯 added to ρ | p-value |", "|---|---|---|---|---|---|---|---|"]
         for r in rows:
             h = r['by_horizon'].get(k, {})
             lines.append(f"| {r['variant']} | {h.get('onsets', 'n/a')} | {f(h.get('power_10'))} | {f(h.get('fpr_10'))} | "
@@ -1146,7 +1147,7 @@ def run_simulation(figures_dir: str, make_plots: bool = True, **design) -> dict:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Script running all analyses presented in the paper')
     parser.add_argument('--target_path', type=str, help='Target directory to read data from.', default='./data_centre')
-    parser.add_argument('--start_date', help='Start date', default='2025-01-01', type=str)
+    parser.add_argument('--start_date', help='Start date', default='2024-01-01', type=str)
     parser.add_argument('--end_date', help='End date', default='2026-01-01', type=str)
     parser.add_argument('--freq', default='5m', type=str,
                         help='Bar size of the series the graphs are estimated on (polars notation: 5m, 1h). '
@@ -1164,10 +1165,10 @@ if __name__ == '__main__':
     parser.add_argument('--horizons_steps', type=int, nargs='+', default=[1, 2, 3],
                         help='Forecast horizons, in bars of --freq, at which power is reported.')
     parser.add_argument('--alpha_levels', type=float, nargs='+', default=[0.01, 0.05, 0.1],
-                        help='Significance levels of the PreCrash test.')
+                        help='Significance levels of the Crash test.')
     parser.add_argument('--val_frac', type=float, default=0.2,
                         help='Share of samples in the validation block (estimates H_bar^N and F_0).')
-    parser.add_argument('--figures_dir', type=str, default=None,
+    parser.add_argument('--figures_dir', type=str, default='./figures_pooled',
                         help='Where figures and precrash_report.md are written (default: ./figures next to this file).')
     parser.add_argument('--entropy_top_k', type=int, default=0,
                         help='Graph entropy uses each node\'s top-k outgoing edges (default 0 = every edge that '
@@ -1189,7 +1190,7 @@ if __name__ == '__main__':
                              'kept).')
     parser.add_argument('--use_options', action='store_true',
                         help='Add the option-implied (SVIX) series to the network (off by default; see DataReader).')
-    parser.add_argument('--walk_forward_folds', type=int, default=4,
+    parser.add_argument('--walk_forward_folds', type=int, default=6,
                         help='Expanding-window evaluation: retrain the model this many times on a growing history, '
                              'each time testing on the next block, and pool the test blocks (writes '
                              'walk_forward_report.md). Default 4; 0 = single train / validation / test split.')

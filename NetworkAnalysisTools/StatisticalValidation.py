@@ -42,6 +42,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import plotly.graph_objects as go
+from NetworkAnalysisTools.DisplayNames import T_HTML
 from plotly.subplots import make_subplots
 from scipy import stats as sp_stats
 from sklearn.metrics import roc_auc_score
@@ -596,7 +597,7 @@ def plot_all(report: dict, outdir: str = './figures') -> Dict[str, go.Figure]:
                            error_y=_err(sizes, [report['size'][a]['size_ci'] for a in ok])))
     fig.add_trace(go.Scatter(x=[f'{a:g}' for a in ok], y=ok, mode='markers', name='nominal alpha',
                              marker=dict(color='black', symbol='line-ew-open', size=40, line=dict(width=2))))
-    fig.update_layout(title='Empirical Size of the PreCrash Test Across Nominal Significance Levels'
+    fig.update_layout(title='Empirical Size of ' + T_HTML + ' Across Nominal Significance Levels'
                             '<br><sup>Normal-regime test observations; 95% moving-block bootstrap intervals</sup>',
                       xaxis=dict(title='nominal alpha', type='category'), yaxis=dict(title='rejection rate'),
                       width=780, height=440, **white)
@@ -609,7 +610,7 @@ def plot_all(report: dict, outdir: str = './figures') -> Dict[str, go.Figure]:
         powers = [by_k[k]['power'] for k in ks]
         fig.add_trace(go.Bar(name=f'alpha={a:g}', x=[f't+{k}' for k in ks], y=powers,
                              error_y=_err(powers, [by_k[k]['power_ci'] for k in ks])))
-    fig.update_layout(title='Empirical Power of the PreCrash Test Across Forecast Horizons'
+    fig.update_layout(title='Empirical Power of ' + T_HTML + ' Across Forecast Horizons'
                             '<br><sup>Crash onsets k steps ahead from a normal state; 95% episode-bootstrap intervals</sup>',
                       barmode='group', xaxis=dict(title='horizon', type='category'),
                       yaxis=dict(title='power', range=[0, 1.05]), width=820, height=440, **white)
@@ -620,14 +621,14 @@ def plot_all(report: dict, outdir: str = './figures') -> Dict[str, go.Figure]:
         return figs
     fc = report['forecast_content']
     fig = make_subplots(rows=1, cols=2, subplot_titles=['Total-Variation Distance to the Realised Graph',
-                                                        'Discriminatory Power  Across Forecast Horizons'])
+                                                        'Discriminatory Power Across Forecast Horizons'])
     fig.add_trace(go.Bar(x=['model', 'persistence', 'climatology'], showlegend=False,
                          y=[fc['graph'][k] for k in ('tv_model', 'tv_persist', 'tv_clim')],
                          marker=dict(color=[_BLUE, _GREY, _GREY])), row=1, col=1)
     ks = list(report['power']['auc'])
-    fig.add_trace(go.Bar(name='T (forecast)', x=[f't+{k}' for k in ks], y=[report['power']['auc'][k] for k in ks],
+    fig.add_trace(go.Bar(name=T_HTML + ' (forecast)', x=[f't+{k}' for k in ks], y=[report['power']['auc'][k] for k in ks],
                          marker=dict(color=_BLUE)), row=1, col=2)
-    fig.add_trace(go.Bar(name='T (persistence)', x=[f't+{k}' for k in ks],
+    fig.add_trace(go.Bar(name=T_HTML + ' (persistence)', x=[f't+{k}' for k in ks],
                          y=[fc['persistence_statistic']['auc'][k] for k in ks], marker=dict(color=_GREY)), row=1, col=2)
     fig.add_hline(y=0.5, line=dict(color='black', dash='dash'), row=1, col=2)
     fig.update_yaxes(range=[0, 1], row=1, col=2)
@@ -707,7 +708,7 @@ def plot_full_validation_report(report: dict, outdir: str = './figures',
     fig.add_trace(go.Scatter(x=Ms, y=[report['mc_convergence'][M]['T_std_across_repeats'] for M in Ms],
                              mode='lines+markers', line=dict(color=_RED, width=2)), row=5, col=1)
     fig.update_xaxes(title_text='MC passes M', row=5, col=1)
-    fig.update_yaxes(title_text='sd of mean T', row=5, col=1)
+    fig.update_yaxes(title_text='sd of mean ' + T_HTML, row=5, col=1)
 
     mid = (n + 1) // 2
     fig.update_yaxes(title_text='rejection rate', row=1, col=1)
@@ -721,7 +722,7 @@ def plot_full_validation_report(report: dict, outdir: str = './figures',
         fig.add_annotation(text=label, xref='paper', yref='paper', x=1.0, xanchor='left',
                            y=(lo + hi) / 2, yanchor='middle', textangle=90, showarrow=False)
     _style(fig)
-    fig.update_layout(title='Validation Summary of the PreCrash Test', showlegend=False,
+    fig.update_layout(title='Validation Summary of ' + T_HTML, showlegend=False,
                       width=max(560, 300 * n + 80), height=1500, paper_bgcolor='white', plot_bgcolor='white',
                       margin=dict(r=70, b=130),
                       coloraxis=dict(colorscale='Blues', cmin=0, cmax=1,
@@ -734,16 +735,7 @@ def plot_full_validation_report(report: dict, outdir: str = './figures',
 
 
 def plot_null_diagnostics(report: dict, outdir: str = './figures', null_distribution: Optional[np.ndarray] = None,
-                          chi2_df: float = 1.0, f_dfs: Tuple[float, float] = (1.0, 2.0),
                           filename: str = 'precrash_null_diagnostics.pdf') -> go.Figure:
-    """
-    "Statistical Diagnostics of the PreCrash Statistic Under the Null Hypothesis": empirical CDF
-    of F_0 (T on held-out normal windows; report['empirical_null']) on top, and QQ plots of it
-    against Normal and Student-t references below (both fitted to the sample by maximum likelihood,
-    so their theoretical quantiles are on T's own scale). chi2_df / f_dfs are unused, kept so
-    existing calls do not break.
-    The test itself uses the empirical quantile of F_0 and assumes none of these shapes.
-    """
     os.makedirs(outdir, exist_ok=True)
     T = np.sort(np.asarray(report['empirical_null'] if null_distribution is None else null_distribution, dtype=float))
     T = T[np.isfinite(T)]
@@ -753,12 +745,23 @@ def plot_null_diagnostics(report: dict, outdir: str = './figures', null_distribu
     probs = (np.arange(1, n + 1) - 0.5) / n
     t_df, t_loc, t_scale = sp_stats.t.fit(T)
     panels = [('Normal', sp_stats.norm.ppf(probs, loc=T.mean(), scale=T.std(ddof=1))),
-              (f'Student-t ({t_df:.1f} d.f.)' if t_df < 200 else 'Student-t',
-               sp_stats.t.ppf(probs, t_df, loc=t_loc, scale=t_scale))]
+              #(f'Student-t ({t_df:.1f} d.f.)' if t_df < 200 else 'Student-t',
+               #sp_stats.t.ppf(probs, t_df, loc=t_loc, scale=t_scale))
+              ]
+    num_cols = len(panels)
+    if num_cols == 1:
+        row2_specs = [{'colspan': 1}]
+        col_widths = None
+    else:
+        row2_specs = [{}] * num_cols
+    specs = [[{'colspan': num_cols}] + [None] * (num_cols - 1), row2_specs]
+    titles = ['Empirical CDF of \U0001d4af under H<sub>0</sub>'] + [p[0] for p in panels]
 
-    fig = make_subplots(rows=2, cols=2, specs=[[{'colspan': 2}, None], [{}] * 2],
-                        subplot_titles=['Empirical CDF of \U0001d4af under H<sub>0</sub>'] + [p[0] for p in panels],
-                        vertical_spacing=0.14, horizontal_spacing=0.1)
+    fig = make_subplots(rows=2, cols=num_cols, specs=specs, subplot_titles=titles, vertical_spacing=0.14,
+                        horizontal_spacing=0.1 if num_cols > 1 else 0.0)
+    # fig = make_subplots(rows=2, cols=2, specs=[[{'colspan': 2}, None], [{}] * 2],
+    #                     subplot_titles=['Empirical CDF of \U0001d4af under H<sub>0</sub>'] + [p[0] for p in panels],
+    #                     vertical_spacing=0.14, horizontal_spacing=0.1)
     fig.add_trace(go.Scatter(x=T, y=np.arange(1, n + 1) / n, mode='lines', line=dict(color=_BLUE, width=2.5)),
                   row=1, col=1)
     for a in report.get('settings', {}).get('alpha_levels', ()):
@@ -775,7 +778,7 @@ def plot_null_diagnostics(report: dict, outdir: str = './figures', null_distribu
     fig.update_yaxes(title_text='Empirical quantiles', row=2, col=1)
     fig.update_xaxes(showline=True, linecolor='black', showgrid=False, zeroline=False)
     fig.update_yaxes(showline=True, linecolor='black', showgrid=False, zeroline=False)
-    fig.update_layout(title='Empirical Null Distribution of the PreCrash Statistic and Distributional Diagnostics',
+    fig.update_layout(title='Empirical Null Distribution of ' + T_HTML + ' and Distributional Diagnostics',
                       showlegend=False, width=1000, height=800, paper_bgcolor='white', plot_bgcolor='white')
     path = os.path.join(outdir, filename)
     fig.write_image(path)

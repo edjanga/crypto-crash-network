@@ -6,8 +6,8 @@ HEIGHT = 900
 TITLE_FONT_SIZE = 60
 LABEL_AXIS_FONT_SIZE = 30
 FEATURE_NAME_MAPPING = {'Open Interest': 'Perps<br>OI', 'open_interest': 'Perps<br>OI',
-                        'open_interest_change_rv': 'Perps<br>OI', 'rv': 'RV', 'vov': 'VoV',
-                        'open_interest_change_vov': 'Perps<br>OI', 'perp_basis': 'Perps<br>Basis',
+                        'open_interest_change': 'log(&#916;OI)', 'rv': 'RV', 'vov': 'VoV',
+                        'open_interest_change_vov': 'Perps<br>OI', 'perp_basis': 'Basis',
                         'perps_rv': 'Perps<br>RV', 'perps_vov': 'Perps<br>VoV',
                         'svix_1d': 'Crypto SVIX<sub>0<span>&#10230;</span>1d</sub>',
                         'svix_7d': 'Crypto SVIX<sub>0<span>&#10230;</span>1w</sub>',

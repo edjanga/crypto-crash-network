@@ -38,6 +38,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from NetworkAnalysisTools.DisplayNames import T_HTML
 from joblib import Parallel, delayed
 from plotly.subplots import make_subplots
 from sklearn.metrics import roc_auc_score
@@ -182,7 +183,7 @@ def write_simulation_report(results: dict, path: str) -> str:
     ci = lambda c: f"[{c[0]:.3f}, {c[1]:.3f}]"
     sizes, alphas, strengths = [str(n) for n in st['n_nodes_grid']], [f'{a:g}' for a in st['alpha_levels']], \
         [f'{b:g}' for b in st['strengths']]
-    out = ["# PreCrash test -- simulation study", "",
+    out = ["# Crash test -- simulation study", "",
            "## Design", "",
            f"- One window is {st['n_obs']} observations of N series from `x_t = x_{{t-1}} A + e_t` with standard normal "
            "innovations; windows are independent.",
@@ -248,7 +249,7 @@ def plot_simulation(results: dict, outdir: str) -> List[str]:
     err = lambda v, c: dict(type='data', array=[ci[1] - x for x, ci in zip(v, c)],
                             arrayminus=[x - ci[0] for x, ci in zip(v, c)], thickness=1.2, width=4)
     fig = make_subplots(rows=1, cols=len(alphas), shared_yaxes=True, horizontal_spacing=0.04,
-                        subplot_titles=[f'level {a}' for a in alphas])
+                        subplot_titles=[f'\u03b1 = {a}' for a in alphas])
     for c, a in enumerate(alphas, start=1):
         size = [results['by_n'][n]['by_alpha'][a]['size'] for n in sizes]
         fig.add_trace(go.Scatter(x=sizes, y=size, mode='lines+markers', name='b = 0 (size)', legendgroup='null',
@@ -268,10 +269,11 @@ def plot_simulation(results: dict, outdir: str) -> List[str]:
     fig.update_yaxes(title_text='rejection rate', range=[-0.02, 1.04], row=1, col=1)
     fig.update_xaxes(showline=True, linecolor=_MUTED, showgrid=False, ticks='outside', tickcolor=_MUTED)
     fig.update_yaxes(showline=False, showgrid=True, gridcolor=_GRID, zeroline=False)
-    fig.update_layout(title='Simulated size and power by network size (solid horizontal line: nominal level; '
-                            'b: strength of the diffuse flow)',
-                      width=330 * len(alphas) + 90, height=500, paper_bgcolor='white', plot_bgcolor='white',
-                      font=dict(color=_INK, size=13), margin=dict(l=70, r=30, t=70, b=60),
+    fig.update_layout(title='Monte Carlo Size and Power of ' + T_HTML + ' as a Function of Network Dimension'
+                            '<br><sup>Solid horizontal line: nominal level; b: strength of the diffuse information flow '
+                            '(b = 0 is the null)</sup>',
+                      width=max(330 * len(alphas) + 90, 900), height=520, paper_bgcolor='white', plot_bgcolor='white',
+                      font=dict(color=_INK, size=13), margin=dict(l=70, r=30, t=95, b=60),
                       legend=dict(orientation='h', yanchor='bottom', y=-0.32, x=0))
     path = os.path.join(outdir, 'simulation_power.pdf')
     fig.write_image(path)
