@@ -54,7 +54,7 @@ ROW_LABELS = {
     'H_embedding': 'Embedding graph: H(G_emb)',
     'P_precrash': 'TGNN classification: P(pre-crash)',
     'd_embedding': 'Embedding distance: d(z_t, z_N)',
-    'T_precrash': 'PreCrash statistic: H(G_hat) - H^N',
+    'T_precrash': 'Crash statistic: H(G_hat) - H^N',
 }
 
 
@@ -150,7 +150,7 @@ def plot_ablation_ladder(report: dict, outdir: str = './figures') -> Dict[str, g
     aucs = [report[r]['auc'] for r in ROW_NAMES]
     fig = go.Figure(go.Bar(x=names, y=aucs, marker=dict(color='#636EFA')))
     fig.add_hline(y=0.5, line=dict(color='black', dash='dash'), annotation=dict(text='chance'))
-    fig.update_layout(title='Out-of-Sample Discriminatory Power Across Graph Representations (Ablation Analysis)',
+    fig.update_layout(title='Out-of-Sample Discriminatory Power (AUC) Across Graph Representations (Ablation Analysis)',
                       yaxis=dict(title='AUC', range=[0, 1]), xaxis=dict(tickangle=-30),
                       width=900, height=500, paper_bgcolor='white', plot_bgcolor='white', margin=dict(b=180))
     fig.write_image(f'{outdir}/ablation_auc.pdf')

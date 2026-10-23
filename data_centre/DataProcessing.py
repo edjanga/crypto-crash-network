@@ -31,8 +31,20 @@ def _standardise_timestamp(df: pl.LazyFrame | pl.DataFrame) -> pl.LazyFrame | pl
     return df.with_columns(pl.col('timestamp').cast(pl.Datetime('ms', time_zone='UTC')))
 
 
+# The three SVIX nodes: constant maturities in calendar days (1 day, 1 week, 1 month).
+SVIX_MATURITIES = (1, 7, 30)
+SVIX_COLUMNS = tuple(f'svix_{d}d' for d in SVIX_MATURITIES)
+# Name under which the option-implied nodes enter the network: they describe the crypto market as a whole, so they
+# appear ONCE in the graph instead of once per asset.
+MARKET_NODE = 'CRYPTO'
+OPTION_COLUMNS = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'bid_price',
+                  'ask_price', 'mid_price', 'underlying_name']
+
+
 def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
-    df = pd.read_parquet(filepath)
+    import pyarrow.parquet as pq
+    available = set(pq.read_schema(filepath).names)
+    df = pd.read_parquet(filepath, columns=[c for c in OPTION_COLUMNS if c in available])
     missing = set(REQUIRED_COLUMNS) - set(df.columns)
     if missing:
         raise ValueError(f"Input file is missing required columns: {missing}")
@@ -73,8 +85,16 @@ def _svix_variance_for_slice(chain: pd.DataFrame, forward: float, tenor_years: f
     return float(variance)
 
 
-def compute_svix(filepath: str, freq: str = '60min', maturities: List[float] = [1.0, 7.0, 30.0],
-                 r: float = 0.0, vol_of_vol_window: int = 24) -> pd.DataFrame:
+def compute_svix(filepath: str, freq: str = '60min', maturities: List[float] = SVIX_MATURITIES,
+                 r: float = 0.0) -> pd.DataFrame:
+    """
+    SVIX (Martin, 2017) of one daily option-chain file at every bar of `freq`: for each expiry, the variance
+    2 e^{rT} / (T F^2) * integral of out-of-the-money put and call prices over strikes, then the total variance
+    interpolated linearly in time between the two expiries that bracket each target maturity (`maturities`, in
+    calendar days), annualised on a 360-day year and returned as a volatility. Columns svix_<d>d.
+    Quotes are the last known quote of each contract in the bar (the files record updates, so a missing value
+    means "no new quote" and the previous one is carried forward within the day).
+    """
     data = _load_and_resample(filepath, freq)
     target_days_list = [float(m) for m in maturities]
     columns = [f"svix_{int(d)}d" for d in target_days_list]
@@ -119,12 +139,92 @@ def compute_svix(filepath: str, freq: str = '60min', maturities: List[float] = [
             row.append(np.sqrt(svix2) if svix2 is not None and svix2 > 0 else np.nan)
         out_index.append(ts)
         out_rows.append(row)
-    svix_df = pd.DataFrame(out_rows, index=pd.DatetimeIndex(out_index, name='timestamp'), columns=columns).sort_index()
-    periods_per_year = pd.Timedelta(days=360) / pd.Timedelta(freq)
-    log_changes = np.log(svix_df).diff()
-    volvol = log_changes.rolling(window=vol_of_vol_window, min_periods=2).std() * np.sqrt(periods_per_year)
-    volvol.columns = [f'{c}_vov' for c in columns]
-    return pd.concat([svix_df, volvol], axis=1)
+    return pd.DataFrame(out_rows, index=pd.DatetimeIndex(out_index, name='timestamp'), columns=columns).sort_index()
+
+
+def _svix_for_file(path, freq: str, cache_dir: str | None) -> pd.DataFrame:
+    """compute_svix of one file, read from / saved to `cache_dir` (one parquet file per option file and bar size)."""
+    cached = None
+    if cache_dir:
+        parts = Path(path).parts
+        cached = Path(cache_dir) / f"{'_'.join(parts[-4:-2])}_{parts[-1]}_{freq}.parquet"
+        if cached.exists():
+            return pd.read_parquet(cached)
+    try:
+        out = compute_svix(filepath=str(path), freq=freq)
+    except Exception as exc:                  # an unreadable or incomplete chain: that day has no SVIX, the run goes on
+        print(f"[svix] WARNING: {path} skipped ({type(exc).__name__}: {exc})")
+        return None
+    if cached is not None:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        out.to_parquet(cached)
+    return out
+
+
+def svix_series(option_paths: list, freq: str, underlyings=None, cache_dir: str | None = None,
+                n_jobs: int = 1, max_fill_bars: int | None = None) -> pd.DataFrame | None:
+    """
+    The crypto-market SVIX at each maturity (svix_1d, svix_7d, svix_30d), one value per bar (UTC):
+      * the daily option chains under <target>/<asset>/<year>/options/ are turned into one SVIX series per
+        underlying with compute_svix (in parallel, cached per file). `underlyings`: tickers matched on the asset
+        folder name ('BTC' matches 'BTCUSDT'); None (default) = every asset with option chains, except
+        EXCLUDED_ASSETS;
+      * each underlying's series is carried forward over gaps of at most `max_fill_bars` bars (default: one hour) --
+        no quotes yet at the start of a day, a short interruption -- and stays missing over longer gaps (a day
+        without a chain);
+      * at every bar, each maturity is the EQUALLY WEIGHTED average of the SVIX of the underlyings available at that
+        bar: 1/n each, n = the number of underlyings with a value. An underlying without a chain on a date simply
+        does not enter that date's average; there is no other weighting and no adjustment for the missing ones.
+    Returns None when no usable option chain is found.
+    """
+    def asset_of(p):
+        return Path(p).parts[-4]
+    excluded = tuple(t.upper() for t in EXCLUDED_ASSETS)
+    candidates = [p for p in option_paths if not any(t in asset_of(p).upper() for t in excluded)]
+    if underlyings:
+        tickers = [str(u).upper() for u in underlyings]
+        candidates = [p for p in candidates if any(t in asset_of(p).upper() for t in tickers)]
+    else:
+        tickers = sorted({asset_of(p).upper() for p in candidates})
+    if not candidates:
+        return None
+    if n_jobs and n_jobs > 1:
+        from joblib import Parallel, delayed
+        frames = Parallel(n_jobs=n_jobs)(delayed(_svix_for_file)(p, freq, cache_dir) for p in candidates)
+    else:
+        frames = [_svix_for_file(p, freq, cache_dir) for p in candidates]
+    by_asset = {}
+    for p, f in zip(candidates, frames):
+        if f is not None and len(f):
+            by_asset.setdefault(asset_of(p), []).append(f)
+    for ticker in tickers:
+        if not any(ticker in name.upper() for name in by_asset):
+            print(f"[svix] WARNING: no usable option chain for {ticker}")
+    if not by_asset:
+        return None
+    step = pd.to_timedelta(freq)
+    limit = max_fill_bars if max_fill_bars is not None else max(1, int(pd.Timedelta('1h') / step))
+    per_asset = {}
+    for asset, fs in sorted(by_asset.items()):
+        one = pd.concat(fs)
+        one.index = pd.DatetimeIndex(one.index)
+        one.index = one.index.tz_localize('UTC') if one.index.tz is None else one.index.tz_convert('UTC')
+        per_asset[asset] = one.groupby(level=0).mean().sort_index()
+    start = min(v.index[0] for v in per_asset.values())
+    end = max(v.index[-1] for v in per_asset.values())
+    grid = pd.date_range(start, end, freq=step, name='timestamp')
+    for asset, one in per_asset.items():
+        one = one.reindex(grid)
+        per_asset[asset] = one.ffill(limit=limit) if limit > 0 else one
+    columns = [c for c in SVIX_COLUMNS if any(c in v.columns for v in per_asset.values())]
+    # one column per underlying for each maturity, then the equal-weighted mean over those with a value
+    svix = pd.DataFrame({c: pd.concat([v[c] for v in per_asset.values() if c in v.columns], axis=1).mean(axis=1)
+                         for c in columns}, index=grid)
+    n_available = pd.concat([v[columns].notna().all(axis=1) for v in per_asset.values()], axis=1).sum(axis=1)
+    counts = n_available[svix.notna().any(axis=1)].value_counts().sort_index(ascending=False)
+    print(f"[svix] equal-weighted SVIX of {len(per_asset)} underlying(s) ({', '.join(per_asset)}); bars by number "
+          f"averaged: " + ', '.join(f"{int(k)}: {v / counts.sum():.1%}" for k, v in counts.items()))
+    return svix
 
 
 def _crash_state(scaled_drawdown: np.ndarray, kappa: float, hold: int) -> np.ndarray:
@@ -134,11 +234,41 @@ def _crash_state(scaled_drawdown: np.ndarray, kappa: float, hold: int) -> np.nda
     return np.where(np.isfinite(scaled_drawdown), state, np.nan)
 
 
+CRASH_INDICES = ('equal', 'btc', 'weighted')
+
+
+def _index_returns(tmp: pl.LazyFrame, index: str, weights: dict | None) -> pl.LazyFrame:
+    """
+    Market index return at each timestamp from the per-asset log returns:
+      'equal'    equal-weighted average over the assets observed at that timestamp (the original definition)
+      'btc'      Bitcoin alone
+      'weighted' fixed weights {ticker: weight} (e.g. approximate market capitalisations), renormalised over the
+                 assets observed at that timestamp; an asset matches a ticker when its name contains it
+    """
+    if index not in CRASH_INDICES:
+        raise ValueError(f"crash index must be one of {CRASH_INDICES} (got {index!r})")
+    name = pl.col('underlying_name').cast(pl.Utf8).str.to_uppercase()
+    if index == 'btc':
+        return tmp.filter(name.str.contains('BTC', literal=True)).group_by('timestamp').agg(
+            pl.col('log_returns').mean().alias('log_returns'))
+    if index == 'weighted':
+        if not weights:
+            raise ValueError("the 'weighted' crash index needs weights, e.g. {'BTC': 0.6, 'ETH': 0.25, ...}")
+        w = pl.lit(None, dtype=pl.Float64)
+        for ticker, value in weights.items():
+            w = pl.when(name.str.contains(str(ticker).upper(), literal=True)).then(pl.lit(float(value))).otherwise(w)
+        tmp = tmp.with_columns(w.alias('_w')).filter(pl.col('_w').is_not_null() & pl.col('log_returns').is_not_null())
+        return tmp.group_by('timestamp').agg(
+            ((pl.col('log_returns') * pl.col('_w')).sum() / pl.col('_w').sum()).alias('log_returns'))
+    return tmp.group_by('timestamp').agg(pl.col('log_returns').mean().alias('log_returns'))
+
+
 def add_drawdown_dummy(df: pl.DataFrame | pl.LazyFrame, freq: str, crash_share: float = 0.05,
                        drawdown_window: int = 24, vol_window: int = 168, calibration_frac: float = 0.5,
-                       hold: int | None = None) -> pl.DataFrame:
+                       hold: int | None = None, index: str = 'equal', weights: dict | None = None) -> pl.DataFrame:
     """
-    Crash STATE of an equal-weighted market index: a volatility-scaled trailing drawdown.
+    Crash STATE of a market index: a volatility-scaled trailing drawdown. `index` / `weights` choose the index
+    (equal-weighted by default; see _index_returns).
 
     Everything stamped at bar s describes the market AT TIME s and uses only returns before s --
     the same convention as the network features (a snapshot at s uses data strictly before s).
@@ -169,7 +299,7 @@ def add_drawdown_dummy(df: pl.DataFrame | pl.LazyFrame, freq: str, crash_share: 
 
     Returns one row per bar: timestamp, market_returns, price, drawdown, volatility,
     scaled_drawdown, drawdown_cutoff (the drawdown level that triggers a breach at that bar),
-    drawdown_dummy.
+    drawdown_dummy, kappa (the calibrated threshold, the same on every row).
     """
     if not 0.0 < crash_share < 1.0:
         raise ValueError(f"crash_share must be in (0, 1) (got {crash_share})")
@@ -177,8 +307,8 @@ def add_drawdown_dummy(df: pl.DataFrame | pl.LazyFrame, freq: str, crash_share: 
         raise ValueError(f"calibration_frac must be in (0, 1] (got {calibration_frac})")
     hold = max(1, drawdown_window // 4) if hold is None else int(hold)
     tmp = df.lazy().sort('timestamp')
-    # Equal-weighted index: average the log returns across symbols at each timestamp, then sum over the bar.
-    tmp = tmp.group_by('timestamp').agg(pl.col('log_returns').mean().alias('log_returns')).sort('timestamp')
+    # Index return at each timestamp (equal-weighted average across symbols by default), then summed over the bar.
+    tmp = _index_returns(tmp, index, weights).sort('timestamp')
     tmp = tmp.group_by_dynamic(
         index_column='timestamp', every=freq).agg(pl.col('log_returns').sum().alias('market_returns'))
     # market_returns at s is the return of bar [s, s + freq). Shift by one so that price at s is the
@@ -216,27 +346,40 @@ def add_drawdown_dummy(df: pl.DataFrame | pl.LazyFrame, freq: str, crash_share: 
     state = _crash_state(z, kappa, hold)
     tmp = tmp.with_columns(
         [(-kappa * pl.col('volatility') * float(np.sqrt(drawdown_window))).alias('drawdown_cutoff'),
-         pl.Series('drawdown_dummy', state).fill_nan(None).cast(pl.Int8)])
+         pl.Series('drawdown_dummy', state).fill_nan(None).cast(pl.Int8),
+         pl.lit(float(kappa)).alias('kappa')])
     onsets = int(np.sum((state[1:] == 1) & (state[:-1] == 0)))
     print(f"[add_drawdown_dummy] kappa={kappa:.3f} set on the first {n_calibration} bars "
           f"(crash share there {np.nanmean(_crash_state(z_cal, kappa, hold)):.2%}); whole sample: crash share "
           f"{np.nanmean(state):.2%}, {onsets} crash episodes; window={drawdown_window} bars, "
-          f"volatility over {vol_window} bars, hold={hold} bars")
+          f"volatility over {vol_window} bars, hold={hold} bars, {index} index")
     return tmp
 
 
 class DataReader:
 
     def __init__(self, target_path: str, start_date: str, end_date: str, crash_share: float = 0.05,
-                 freq: str = '1h', calibration_frac: float = 0.5, use_options: bool = False):
+                 freq: str = '1h', calibration_frac: float = 0.5, use_options: bool = False,
+                 crash_index: str = 'equal', crash_index_weights: dict | None = None,
+                 crash_hold_hours: float | None = None, svix_underlyings=None, svix_cache_dir: str | None = None,
+                 n_jobs: int = 1):
         """
-        use_options: add the option-implied (SVIX) series to the network. Off by default: they are joined
-        by exact timestamp, so every bar without an option value is dropped from the whole table, and
-        they add three series per asset (the network then differs from one built without options).
+        The network table has one row per (asset, bar) with the asset's realised variance (rv, spot) and, when
+        perpetuals files exist, the signed log change in open interest and the basis.
+        use_options: also add the three SVIX nodes (1 day, 1 week, 1 month; see svix_series): at every bar, the
+        equally weighted average of the SVIX of the underlyings whose option chains are available at that bar
+        (`svix_underlyings`: None = every asset with option chains). They describe the market as a
+        whole, so they enter the table ONCE, as rows of the pseudo-asset MARKET_NODE, not once per asset; a bar
+        without options only leaves these three nodes missing. svix_cache_dir: where the SVIX of each option file
+        is cached (recommended: the chains are large); n_jobs: processes for the SVIX computation.
         crash_share: share of bars in the crash state over the calibration period (see
         add_drawdown_dummy). Replaces the old `drawdown_threshold` (a fixed percentage fall).
         calibration_frac: first share of the sample on which the crash threshold is set; pass the
         training share so the labels of the validation and test blocks do not depend on their own data.
+        crash_index / crash_index_weights: the market index the crash state is defined on ('equal' = equal-weighted
+        average of the assets, 'btc' = Bitcoin only, 'weighted' = fixed weights {ticker: weight}).
+        crash_hold_hours: how long the crash state stays on after the last breach (None = a quarter of the drawdown
+        window, i.e. 6 hours for a one-day window).
         """
         self._target_path = target_path
         self._date_range = pd.date_range(start=start_date, end=end_date, inclusive='left')
@@ -274,24 +417,26 @@ class DataReader:
         # Crash state at each bar: drawdown from the trailing one-day peak, scaled by the volatility of
         # the preceding week, flagged when it breaches a threshold fixed on the calibration period.
         # Backward-looking, so the flag at bar s is observable at s.
+        hold = None if crash_hold_hours is None else \
+            max(1, int(round(crash_hold_hours * self._n_intraday_periods / 24)))
         drawdown = add_drawdown_dummy(df=self._spot_data, freq=self._freq, crash_share=crash_share,
                                       drawdown_window=self._n_intraday_periods,
                                       vol_window=7 * self._n_intraday_periods,
-                                      calibration_frac=calibration_frac)
+                                      calibration_frac=calibration_frac, hold=hold,
+                                      index=crash_index, weights=crash_index_weights)
         self.drawdown = drawdown.select(['timestamp', 'drawdown', 'drawdown_cutoff', 'scaled_drawdown',
                                          'realised_volatility', 'drawdown_dummy']).to_pandas()
         self.drawdown = self.drawdown.set_index('timestamp')
+        # the calibrated threshold: a bar is in the crash state when its scaled drawdown is <= -kappa
+        self.kappa = float(drawdown['kappa'][0])
         self._resampled_vols_spots = self._spot_data.sort(['underlying_name', 'timestamp'])
         self._resampled_vols_spots = self._resampled_vols_spots.drop_nulls('log_returns')
         self._resampled_vols_spots = \
             self._resampled_vols_spots.group_by_dynamic(index_column='timestamp', every=self._freq, closed='left',
                                                         label='left', group_by='underlying_name')
-        self._resampled_vols_spots = self._resampled_vols_spots.agg([(pl.col('log_returns') ** 2).sum().alias('rv'),
-                                                                   (pl.col('log_returns') ** 4).sum().alias('vov')])
+        self._resampled_vols_spots = self._resampled_vols_spots.agg((pl.col('log_returns') ** 2).sum().alias('rv'))
         self._resampled_vols_spots = self._resampled_vols_spots.with_columns(
-            [(pl.col('rv') * self._annualised_scaling_factor).alias('rv'),
-             (((2.0 / 3.0) * pl.col('vov')).sqrt() * self._annualised_scaling_factor).alias('vov')]
-        )
+            (pl.col('rv') * self._annualised_scaling_factor).alias('rv'))
         self._resampled_vols_spots = self._resampled_vols_spots.sort(['underlying_name', 'timestamp'])
         ####################################### Aggregated Perps Features ##############################################
         perp_paths = [path
@@ -315,11 +460,6 @@ class DataReader:
                 self._perp_data.with_columns((pl.col('underlying_price').sub(pl.col('price'))).alias('perp_basis'))
             self._perp_data = \
                 self._perp_data.with_columns(pl.col('perp_basis')/(pl.col('underlying_price')).alias('perp_basis'))
-            # Open interest enters the network as its SIGNED log change over each bar,
-            #     open_interest_change_t = log OI(end of bar t) - log OI(end of bar t - 1),
-            # which separates positions being opened (> 0) from positions being closed or liquidated (< 0).
-            # Rows are sorted before any difference is taken, and a change is only computed between two
-            # consecutive bars: after a gap in the data it is left missing instead of spanning the gap.
             self._perp_data = self._perp_data.sort(['underlying_name', 'timestamp'])
             self._perp_data = self._perp_data.filter(pl.col('open_interest') > 0)
             self._perp_data = \
@@ -335,7 +475,7 @@ class DataReader:
                 .otherwise(None).alias('open_interest_change'))
             self._perp_data = self._perp_data.select(['timestamp', 'underlying_name', 'open_interest_change',
                                                       'perp_basis'])
-        ###################################### Individual Option Features ##############################################
+        ######################################## Option-Implied Features ###############################################
         self._svix = None
         option_chain_paths = \
             [path
@@ -343,55 +483,34 @@ class DataReader:
              for path in Path(self._target_path).glob(f'*/*/options/{date.strftime(DATE_FORMAT)}')]
         self.n_option_files = len(option_chain_paths)
         if use_options and len(option_chain_paths) > 0:
-            self._svix = dict()
-            for underlying_name in SYMBOLS[:1]:
-                symbol_option_chain_paths = \
-                    [option_chain_path for option_chain_path in option_chain_paths if underlying_name
-                     in option_chain_path.parts]
-                symbol_svix = []
-                for chain in symbol_option_chain_paths:
-                    symbol_svix.append(compute_svix(filepath=chain, freq=self._freq))
-                self._svix[underlying_name] = \
-                    pl.from_dataframe(pd.concat(symbol_svix)).with_columns(
-                        pl.lit(underlying_name).alias('underlying_name')).lazy()
-            self._svix = pl.concat(self._svix.values())
-            self._svix = _standardise_timestamp(self._svix)
-            self._svix = self._svix.sort('timestamp').group_by('timestamp').agg(pl.col(pl.Float64).mean())
+            svix = svix_series(option_chain_paths, freq=self._freq, underlyings=svix_underlyings,
+                               cache_dir=svix_cache_dir, n_jobs=n_jobs)
+            if svix is not None:
+                self._svix = _standardise_timestamp(pl.from_pandas(svix.reset_index()).with_columns(
+                    pl.lit(MARKET_NODE).alias('underlying_name')).lazy())
+                print(f"[DataReader] SVIX nodes {', '.join(SVIX_COLUMNS)} from {self.n_option_files} option files "
+                      f"({'all underlyings with chains' if not svix_underlyings else ', '.join(map(str, svix_underlyings))}"
+                      f"); {float(svix.notna().all(axis=1).mean()):.1%} of {len(svix)} bars have all three")
         ############################################## Whole Network ###################################################
-        # FIX: this used to join self.drawdown into the feature table. After set_index('timestamp')
-        # the pandas frame no longer has a 'timestamp' column (pl.from_dataframe drops the index),
-        # so the join failed -- and the crash labels never belong in the feature table anyway.
         self._master_table = _standardise_timestamp(self._resampled_vols_spots)
-        if self._svix is not None:
-            self._master_table = self._master_table.join(self._svix, on='timestamp')
         if self._perp_data is not None:
             self._master_table = \
                 self._master_table.join(_standardise_timestamp(self._perp_data),
                                         on=['underlying_name', 'timestamp'], how='left')
-        self.network_table = None
-
-    @property
-    def uncertainty_type(self) -> str:
-        return self._uncertainty_type
+        if self._svix is not None:
+            # the market-level nodes are extra rows (pseudo-asset MARKET_NODE); their other features are empty, as
+            # the SVIX columns are for the assets, and the empty (asset, feature) pairs are dropped when the table is
+            # made wide
+            self._master_table = pl.concat([self._master_table, self._svix], how='diagonal_relaxed')
+        feature_cols = ['rv'] + (['open_interest_change', 'perp_basis'] if self._perp_data is not None else []) + \
+            (list(SVIX_COLUMNS) if self._svix is not None else [])
+        names = self._master_table.collect_schema().names()
+        self.network_table = self._master_table.select(['timestamp', 'underlying_name'] +
+                                                       [c for c in feature_cols if c in names])
 
     @property
     def intraday_periods(self) -> int:
         return self._n_intraday_periods
-
-    @uncertainty_type.setter
-    def uncertainty_type(self, uncertainty_type: str) -> None:
-        self._uncertainty_type = uncertainty_type
-        common_cols = ['timestamp', 'underlying_name']
-        if self._perp_data is not None:
-            # the perpetuals series are the same for every uncertainty type: signed change in open interest
-            # and basis; only the spot measure (realised variance or vol-of-vol) changes with the type
-            common_cols += ['open_interest_change', 'perp_basis']
-        if self._svix is not None:
-            svix_cols = [f"svix_{d}{ {'rv': '', 'vov': '_vov'}[uncertainty_type]}" for d in ['1d', '7d', '30d']]
-            common_cols = common_cols + svix_cols
-        self.network_table = self._master_table.select(
-            common_cols + [feature for feature in self._master_table.collect_schema().names()
-                           if uncertainty_type in feature in feature and feature not in common_cols])
 
     @property
     def date_range(self):
@@ -401,8 +520,4 @@ class DataReader:
 if __name__ == '__main__':
     data_reader_obj = \
         DataReader(target_path='.', start_date='2023-01-01', end_date='2023-03-01', crash_share=.05)
-    data_reader_obj.uncertainty_type = 'rv'
     print(data_reader_obj.network_table.collect().head())
-    data_reader_obj.uncertainty_type = 'vov'
-    print(data_reader_obj.network_table.collect().head())
-    pdb.set_trace()

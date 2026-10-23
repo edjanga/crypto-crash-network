@@ -1,9 +1,6 @@
-from __future__ import annotations
-
 import os
 import pickle
 import types
-
 from sklearn.covariance import graphical_lasso as glasso
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
 import optuna
@@ -125,10 +122,32 @@ def _te_from_codes(x: np.ndarray, y: np.ndarray, z: np.ndarray, b: int) -> np.nd
     return np.maximum(terms.sum(axis=(1, 2, 3)), 0.0)
 
 
+EDGE_FILTERS = ('quantile', 'fdr', 'bonferroni')
+PVALUE_METHODS = ('empirical', 'normal')
+
+
+def benjamini_hochberg(p_values: np.ndarray, q: float) -> np.ndarray:
+    """Boolean mask of the hypotheses rejected by the Benjamini-Hochberg step-up procedure at FDR level q
+    (NaN p-values are never rejected and do not count among the tests)."""
+    shape = np.shape(p_values)
+    p = np.asarray(p_values, dtype=float).ravel()
+    keep = np.zeros(p.shape, dtype=bool)
+    ok = np.flatnonzero(np.isfinite(p))
+    m = len(ok)
+    if m == 0:
+        return keep.reshape(shape)
+    order = ok[np.argsort(p[ok], kind='stable')]
+    below = p[order] <= q * np.arange(1, m + 1) / m
+    if below.any():
+        keep[order[:np.flatnonzero(below).max() + 1]] = True
+    return keep.reshape(shape)
+
+
 def transfer_entropy_matrix_numpy(df: pd.DataFrame, n_bins: int = 5, lag: int = 1,
                                   min_count_per_cell: int = 5, min_obs: int = 30,
                                   n_surrogates: int = 0, surrogate_quantile: float = 0.95,
-                                  seed: int = 0) -> pd.DataFrame:
+                                  seed: int = 0, edge_filter: str = 'quantile', fdr_q: float = 0.05,
+                                  pvalue_method: str = 'empirical', return_pvalues: bool = False):
     """
     Discretized transfer entropy TE_{i -> j} = I(X_j,t ; X_i,t-lag | X_j,t-lag), in nats.
 
@@ -143,7 +162,32 @@ def transfer_entropy_matrix_numpy(df: pd.DataFrame, n_bins: int = 5, lag: int = 
     the `surrogate_quantile` quantile of the shuffled values, and its weight is the excess over the
     shuffled mean, TE - mean(TE_shuffled); every other edge is set to exactly 0. The graph is then
     sparse: an edge means "more flow than chance produces on this sample".
+
+    edge_filter: how an edge is declared significant (only used when n_surrogates > 0).
+        'quantile'   (default, the original rule) TE above the `surrogate_quantile` quantile of its own
+                     shuffles: every edge is screened separately at level 1 - surrogate_quantile, so with
+                     m = n(n - 1) edges about (1 - surrogate_quantile) * m spurious edges per graph survive
+                     when no flow is real.
+        'fdr'        Benjamini-Hochberg across all the edges of the graph at false-discovery rate `fdr_q`,
+                     applied to the surrogate p-values of the edges.
+        'bonferroni' every edge at level fdr_q / m (family-wise error control, the most conservative).
+    pvalue_method: the p-value of an edge under the shuffle null.
+        'empirical'  (1 + #{shuffled TE >= TE}) / (n_surrogates + 1). Exact under the null, but never below
+                     1 / (n_surrogates + 1): with m edges, Benjamini-Hochberg can keep an edge only if
+                     1 / (n_surrogates + 1) <= fdr_q * k / m for some k, so 'fdr' needs a few hundred
+                     shuffles or more, and 'bonferroni' needs n_surrogates >= m / fdr_q.
+        'normal'     one-sided normal tail of (TE - mean) / sd of the shuffled values: resolves small p-values
+                     with few shuffles, but the shuffle distribution of TE is right-skewed, so these p-values are
+                     too small: on independent series FDR at 5% with them keeps a spurious edge in about half of
+                     the graphs (main.py --null_network). Use 'empirical' with enough shuffles.
+    The weight of a kept edge is always TE - mean(shuffled TE), as above.
+    return_pvalues: also return the matrix of edge p-values (NaN where the edge was not tested), i.e.
+        (te_df, p_df) instead of te_df.
     """
+    if edge_filter not in EDGE_FILTERS:
+        raise ValueError(f"edge_filter must be one of {EDGE_FILTERS} (got {edge_filter!r})")
+    if pvalue_method not in PVALUE_METHODS:
+        raise ValueError(f"pvalue_method must be one of {PVALUE_METHODS} (got {pvalue_method!r})")
     if lag < 1:
         raise ValueError(f"lag must be >= 1 (got {lag})")
     data = df.copy()
@@ -158,8 +202,14 @@ def transfer_entropy_matrix_numpy(df: pd.DataFrame, n_bins: int = 5, lag: int = 
     n_vars = len(columns)
     raw_arr = data.to_numpy(dtype=float)
     te_matrix = np.zeros((n_vars, n_vars), dtype=float)
+    p_matrix = np.full((n_vars, n_vars), np.nan)
+
+    def result():
+        te_df = pd.DataFrame(te_matrix, index=columns, columns=columns)
+        return (te_df, pd.DataFrame(p_matrix, index=columns, columns=columns)) if return_pvalues else te_df
+
     if raw_arr.shape[0] <= lag or n_vars < 2:
-        return pd.DataFrame(te_matrix, index=columns, columns=columns)
+        return result()
 
     # Quantile binning per column (0 .. effective_n_bins-1), NaNs tracked by valid_mask.
     discrete_arr = np.zeros_like(raw_arr, dtype=np.int64)
@@ -191,10 +241,30 @@ def transfer_entropy_matrix_numpy(df: pd.DataFrame, n_bins: int = 5, lag: int = 
             shuffled = rng.permuted(np.tile(y, (n_surrogates, 1)), axis=1)
             values = _te_from_codes(x, np.vstack([y[None, :], shuffled]), z, b)
             te, null = float(values[0]), values[1:]
-            if te > np.quantile(null, surrogate_quantile):
-                te_matrix[i, j] = max(0.0, te - float(null.mean()))
+            excess = max(0.0, te - float(null.mean()))
+            if pvalue_method == 'empirical':
+                p_matrix[i, j] = (1.0 + float(np.sum(null >= te))) / (len(null) + 1.0)
+            else:
+                sd = float(null.std(ddof=1)) if len(null) > 1 else 0.0
+                p_matrix[i, j] = float(_normal_sf((te - null.mean()) / sd)) if sd > 0 else float(te <= null.mean())
+            if edge_filter == 'quantile':
+                if te > np.quantile(null, surrogate_quantile):
+                    te_matrix[i, j] = excess
+            else:
+                te_matrix[i, j] = excess           # provisional: filtered on the whole graph below
+    if n_surrogates > 0 and edge_filter != 'quantile':
+        tested = np.isfinite(p_matrix)
+        m = int(tested.sum())
+        keep = benjamini_hochberg(p_matrix, fdr_q) if edge_filter == 'fdr' else \
+            (tested & (np.nan_to_num(p_matrix, nan=1.0) <= fdr_q / max(m, 1)))
+        te_matrix[~keep] = 0.0
+    return result()
 
-    return pd.DataFrame(te_matrix, index=columns, columns=columns)
+
+def _normal_sf(z) -> np.ndarray:
+    """Upper tail of the standard normal (no scipy dependency at import time)."""
+    from math import erfc, sqrt
+    return np.vectorize(lambda v: 0.5 * erfc(v / sqrt(2.0)))(np.asarray(z, dtype=float))
 
 
 # Single public name used by the rest of the pipeline. (The old pandas implementation that
@@ -359,6 +429,33 @@ class GraphSnapshot:
     node_features: torch.Tensor
     node_mask: torch.Tensor
     te_graph: torch.Tensor  # row-normalized RAW TE; this is the t+1 forecast target
+
+
+def _te_graph_or_error(network_table, timestamp, lag, window_bars, n_surrogates, edge_filter, fdr_q, pvalue_method):
+    """One transfer-entropy graph for the parallel build in NetworkModel.train (the error is returned, not raised)."""
+    try:
+        return NetworkModel._te_matrix_for_timestamp(network_table, timestamp, lag=lag, lookback_periods=window_bars,
+                                                     n_surrogates=n_surrogates, edge_filter=edge_filter, fdr_q=fdr_q,
+                                                     pvalue_method=pvalue_method)
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        return exc
+
+
+def rolling_correlations(network_table: pd.DataFrame, window_bars: int, graph_freq: Optional[str] = None) -> pd.DataFrame:
+    """
+    Correlation matrix of the `window_bars` rows strictly before each timestamp (stacked: one row per timestamp and
+    series), on the graph grid when `graph_freq` is given. A series with a missing value in a window (a day without
+    option chains, a gap in the perpetuals) has NaN correlations there; only the rows that are ENTIRELY missing are
+    dropped, so the graph of that hour is still built on the other series (training_glasso and the transfer-entropy
+    step keep the fully observed nodes of each window). Dropping every row with any NaN, as before, removed the whole
+    graph of every hour whose window touched a gap in a single series.
+    """
+    corr = network_table.rolling(window=window_bars, closed='left').corr().dropna(how='all')
+    if graph_freq is not None:
+        # keep the timestamps on the graph grid only (e.g. every full hour of a 5-minute table)
+        level0 = corr.index.get_level_values(0)
+        corr = corr.loc[level0 == level0.floor(pd.to_timedelta(graph_freq))]
+    return corr
 
 
 class TemporalGraphDataset(torch.utils.data.Dataset):
@@ -855,7 +952,8 @@ class NetworkModel:
     @staticmethod
     def _te_matrix_for_timestamp(network_table: pd.DataFrame, timestamp: pd.Timestamp,
                                  lag: int = 1, lookback_periods: int = 240,
-                                 n_bins: int = 5, n_surrogates: int = 0) -> Tuple[np.ndarray, List[str]]:
+                                 n_bins: int = 5, n_surrogates: int = 0, edge_filter: str = 'quantile',
+                                 fdr_q: float = 0.05, pvalue_method: str = 'empirical') -> Tuple[np.ndarray, List[str]]:
         """
         TE over the `lookback_periods` ROWS of network_table strictly before `timestamp`
         (same window length and same closed-left convention as the GLASSO features).
@@ -869,7 +967,8 @@ class NetworkModel:
         if len(alive_cols) < 2:
             raise ValueError(f"fewer than 2 fully-observed columns in the TE window ending {timestamp}")
         te_df = transfer_entropy_matrix(window_slice.loc[:, alive_cols], lag=lag, n_bins=n_bins,
-                                        n_surrogates=n_surrogates)
+                                        n_surrogates=n_surrogates, edge_filter=edge_filter, fdr_q=fdr_q,
+                                        pvalue_method=pvalue_method)
         return te_df.to_numpy(dtype=float), list(te_df.index)
 
     # ------------------------------------------------------------------------------------
@@ -886,7 +985,9 @@ class NetworkModel:
               glasso_cache_path: Optional[str] = None, entropy_top_k: Optional[int] = None,
               standardize_features: bool = True, selection_metric: str = 'graph',
               split=None, window_bars: Optional[int] = None, graph_freq: Optional[str] = None,
-              te_surrogates: int = 0, verbose: bool = True) -> None:
+              te_surrogates: int = 0, te_edge_filter: str = 'quantile', te_fdr_q: float = 0.05,
+              te_pvalue_method: str = 'empirical', te_cache_path: Optional[str] = None,
+              verbose: bool = True) -> None:
         """
         One-step-ahead task. A window's inputs are the L graphs G_{t-L+1}, ..., G_t; the model
         forecasts G_hat_{t+1} and the label is the crash flag C_{t+1} of the next step.
@@ -929,6 +1030,13 @@ class NetworkModel:
         te_surrogates: > 0 builds the graphs from effective transfer entropy with a noise floor (see
         transfer_entropy_matrix_numpy): edges not distinguishable from shuffled data are removed.
         Graph entropy is then normalised by log(n - 1) (graph_entropy(normalise='size')).
+        te_edge_filter / te_fdr_q / te_pvalue_method: which edges survive the noise floor -- each edge against
+        the 95% quantile of its own shuffles ('quantile', the original rule), Benjamini-Hochberg across the
+        edges of each graph at false-discovery rate te_fdr_q ('fdr'), or Bonferroni ('bonferroni'); see
+        transfer_entropy_matrix_numpy.
+        te_cache_path: file in which the transfer-entropy graphs are saved and reloaded, like the GLASSO fits.
+        With many shuffles the graphs are the slow step; they do not depend on the crash labels, so runs that
+        change only the labels (crash share, crash definition) reuse them. None disables it.
         split: optional callable (n_samples, embargo) -> (train_idx, val_idx, test_idx) that replaces
         the single chronological split (val_frac / test_frac are then ignored); used for walk-forward
         evaluation, see walk_forward_split. The blocks must be in time order: train, val, test.
@@ -951,22 +1059,23 @@ class NetworkModel:
         te_surrogates = int(te_surrogates or 0)
         self.entropy_norm = 'size' if te_surrogates > 0 else 'support'
         window_bars = int(window_bars) if window_bars else int(L * intraday_period)
+        if te_edge_filter not in EDGE_FILTERS:
+            raise ValueError(f"te_edge_filter must be one of {EDGE_FILTERS} (got {te_edge_filter!r})")
         self.graph_settings = {'window_bars': window_bars, 'graph_freq': graph_freq, 'te_surrogates': te_surrogates,
-                               'entropy_norm': self.entropy_norm}
+                               'entropy_norm': self.entropy_norm, 'te_edge_filter': te_edge_filter,
+                               'te_fdr_q': float(te_fdr_q), 'te_pvalue_method': te_pvalue_method}
         if graph_loss_type not in ('kl', 'mse'):
             raise ValueError(f"graph_loss_type must be 'kl' or 'mse' (got {graph_loss_type!r})")
-        rolling_network_table_corr = network_table.rolling(window=window_bars, closed='left').corr().dropna()
-        if graph_freq is not None:
-            # keep the timestamps on the graph grid only (e.g. every full hour of a 5-minute table)
-            level0 = rolling_network_table_corr.index.get_level_values(0)
-            on_grid = level0 == level0.floor(pd.to_timedelta(graph_freq))
-            rolling_network_table_corr = rolling_network_table_corr.loc[on_grid]
+        rolling_network_table_corr = rolling_correlations(network_table, window_bars, graph_freq)
         glasso_ts = rolling_network_table_corr.index.get_level_values(0).unique()
         if verbose:
             print(f"[NetworkModel.train] {len(glasso_ts)} graphs"
                   f"{'' if graph_freq is None else ' (one per ' + str(graph_freq) + ')'}, each estimated on the "
                   f"{window_bars} bars before it"
                   + (f"; transfer entropy keeps edges above the noise floor of {te_surrogates} shuffles"
+                     + ("" if te_edge_filter == 'quantile' else
+                        f" ({te_edge_filter} across the edges of each graph at {te_fdr_q:g}, {te_pvalue_method} "
+                        f"p-values)")
                      if te_surrogates else ""))
         cache_key = {'n_timestamps': int(len(glasso_ts)),
                      'first': str(glasso_ts[0]) if len(glasso_ts) else None,
@@ -1027,7 +1136,8 @@ class NetworkModel:
         te_matrices, pc_matrices, alive_node_ids, aligned_labels, used_timestamps = [], [], [], [], []
         skipped_no_te, skipped_too_few_nodes, skipped_no_label = 0, 0, 0
         first_te_error: Optional[Exception] = None
-        parts_key = (int(L), int(window_bars), int(te_surrogates), int(label_horizon_steps), int(te_lag), len(fitted_ts),
+        parts_key = (int(L), int(window_bars), int(te_surrogates), te_edge_filter, float(te_fdr_q), te_pvalue_method,
+                     int(label_horizon_steps), int(te_lag), len(fitted_ts),
                      str(fitted_ts[0]), str(fitted_ts[-1]), tuple(network_table.shape),
                      hash(label_values.tobytes()), hash(label_pos.tobytes()))
         reuse_parts = self._dataset_parts is not None and self._dataset_parts[0] == parts_key
@@ -1037,6 +1147,43 @@ class NetworkModel:
             if verbose:
                 print("[NetworkModel.train] reusing the transfer-entropy graphs built by the previous train() call")
 
+        # transfer-entropy graphs saved by an earlier run with the same data and graph settings
+        te_cache_key = {'columns': [str(c) for c in network_table.columns], 'window_bars': int(window_bars),
+                        'te_lag': int(te_lag), 'te_surrogates': int(te_surrogates), 'edge_filter': te_edge_filter,
+                        'fdr_q': float(te_fdr_q), 'pvalue_method': te_pvalue_method,
+                        'n_rows': int(network_table.shape[0]), 'first_row': str(network_table.index[0]),
+                        'last_row': str(network_table.index[-1])}
+        te_cache, te_cache_new = {}, 0
+        if te_cache_path and not reuse_parts and os.path.exists(te_cache_path):
+            with open(te_cache_path, 'rb') as fh:
+                stored = pickle.load(fh)
+            if stored.get('key') == te_cache_key:
+                te_cache = stored['graphs']
+                if verbose:
+                    print(f"[NetworkModel.train] loaded {len(te_cache)} transfer-entropy graphs from {te_cache_path}")
+            elif verbose:
+                print(f"[NetworkModel.train] transfer-entropy cache {te_cache_path} was built with different data or "
+                      f"graph settings -- recomputing.")
+        if not reuse_parts:
+            # compute the missing graphs in parallel (the slow step with many shuffles); errors are kept per timestamp
+            # and handled in the loop below exactly as before
+            todo = [ts for ts, pos in zip(fitted_ts, label_pos)
+                    if ts not in te_cache and pos >= 0 and pos + label_horizon_steps - 1 < len(label_values)
+                    and np.isfinite(label_values[pos + label_horizon_steps - 1])]
+            if todo and cpu_count and cpu_count > 1:
+                if verbose:
+                    print(f"[NetworkModel.train] building {len(todo)} transfer-entropy graphs on {cpu_count} processes")
+                built = Parallel(n_jobs=cpu_count, batch_size=max(1, len(todo) // (cpu_count * 20)))(
+                    # each job gets only the rows its window uses, not the whole table
+                    delayed(_te_graph_or_error)(
+                        network_table.iloc[max(0, network_table.index.searchsorted(ts, side='left') - window_bars):
+                                           network_table.index.searchsorted(ts, side='left')],
+                        ts, te_lag, window_bars, te_surrogates, te_edge_filter, te_fdr_q, te_pvalue_method)
+                    for ts in todo)
+                for ts, result in zip(todo, built):
+                    if not isinstance(result, Exception):
+                        te_cache[ts] = result
+                        te_cache_new += 1
         for timestamp, pos in ([] if reuse_parts else zip(fitted_ts, label_pos)):
             study = self._fitted_windows[timestamp]
             pc_node_ids = study.user_attrs['node_ids']
@@ -1050,10 +1197,16 @@ class NetworkModel:
                 skipped_no_label += 1
                 continue
             try:
-                te_matrix_full, te_node_ids = \
-                    NetworkModel._te_matrix_for_timestamp(network_table, timestamp, lag=te_lag,
-                                                          lookback_periods=window_bars,
-                                                          n_surrogates=te_surrogates)
+                if timestamp in te_cache:
+                    te_matrix_full, te_node_ids = te_cache[timestamp]
+                else:
+                    te_matrix_full, te_node_ids = \
+                        NetworkModel._te_matrix_for_timestamp(network_table, timestamp, lag=te_lag,
+                                                              lookback_periods=window_bars,
+                                                              n_surrogates=te_surrogates, edge_filter=te_edge_filter,
+                                                              fdr_q=te_fdr_q, pvalue_method=te_pvalue_method)
+                    te_cache[timestamp] = (te_matrix_full, te_node_ids)
+                    te_cache_new += 1
             except (ValueError, np.linalg.LinAlgError) as exc:
                 # Narrow on purpose: a programming error (NameError, TypeError, ...) must crash
                 # loudly instead of being counted as "no TE data" for every timestamp.
@@ -1071,6 +1224,12 @@ class NetworkModel:
             alive_node_ids.append(common_ids)
             aligned_labels.append(float(label_values[label_at]))
             used_timestamps.append(timestamp)
+        if te_cache_path and te_cache_new:
+            os.makedirs(os.path.dirname(os.path.abspath(te_cache_path)), exist_ok=True)
+            with open(te_cache_path, 'wb') as fh:
+                pickle.dump({'key': te_cache_key, 'graphs': te_cache}, fh)
+            if verbose:
+                print(f"[NetworkModel.train] saved {len(te_cache)} transfer-entropy graphs to {te_cache_path}")
         self._dataset_parts = (parts_key, (te_matrices, pc_matrices, alive_node_ids, aligned_labels, used_timestamps,
                                            skipped_no_te, skipped_too_few_nodes, skipped_no_label))
         if verbose:
@@ -1332,6 +1491,36 @@ class NetworkModel:
         ds = self.tgnn_dataset
         offset = ds.L - 1 if which == 'last_input' else ds.L
         return np.array([self._entropy(ds.snapshots[i + offset].te_graph.numpy()) for i in _subset_indices(loader)])
+
+    def te_network_statistics(self, loader, which: str = 'last_input') -> Dict[str, np.ndarray]:
+        """
+        Simple statistics of the REALISED effective transfer-entropy graph (before row normalisation) per window
+        of `loader` (shuffle=False), the closer network competitors of the entropy statistic:
+            te_density        share of the n(n - 1) possible directed edges that survive the noise floor
+            te_total          total effective transfer entropy (sum of the edge weights, in nats)
+            te_average        average weight of a surviving edge
+            te_concentration  Herfindahl index of the nodes' out-strengths, sum_i (s_i / sum_j s_j)^2:
+                              1 when one node sends all the flow, 1 / n when every node sends the same
+        A graph with no surviving edge gets 0 for every statistic (no flow), so no window is dropped.
+        which='last_input' -> the graph at t, as for the statistic on the observed graph.
+        """
+        if self._dataset_parts is None:
+            raise RuntimeError("call train() first")
+        te_matrices = self._dataset_parts[1][0]
+        offset = self.tgnn_dataset.L - 1 if which == 'last_input' else self.tgnn_dataset.L
+        out = {name: [] for name in ('te_density', 'te_total', 'te_average', 'te_concentration')}
+        for i in _subset_indices(loader):
+            te = np.array(te_matrices[i + offset], dtype=float)
+            np.fill_diagonal(te, 0.0)
+            n = te.shape[0]
+            n_edges = int((te > 0).sum())
+            strength = te.sum(axis=1)
+            total = float(strength.sum())
+            out['te_density'].append(n_edges / max(n * (n - 1), 1))
+            out['te_total'].append(total)
+            out['te_average'].append(total / n_edges if n_edges else 0.0)
+            out['te_concentration'].append(float(((strength / total) ** 2).sum()) if total > 0 else 0.0)
+        return {name: np.asarray(v, dtype=float) for name, v in out.items()}
 
     # ------------------------------------------------------------------------------------
     # Inference

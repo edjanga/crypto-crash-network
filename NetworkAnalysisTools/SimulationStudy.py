@@ -39,6 +39,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from NetworkAnalysisTools.DisplayNames import T_HTML
+from NetworkAnalysisTools.LatexTables import export_latex
 from joblib import Parallel, delayed
 from plotly.subplots import make_subplots
 from sklearn.metrics import roc_auc_score
@@ -70,12 +71,14 @@ def simulate_window(A: np.ndarray, n_obs: int, rng: np.random.Generator, burn_in
 
 
 def _window_entropy(n_nodes: int, primary: float, strength: float, n_extra: int, n_obs: int, n_surrogates: int,
-                    seed: int) -> float:
+                    seed: int, edge_filter: str = 'quantile', fdr_q: float = 0.05,
+                    pvalue_method: str = 'empirical') -> float:
     """Entropy of the effective transfer-entropy graph of one simulated window."""
     rng = np.random.default_rng(seed)
     x = simulate_window(coupling_matrix(n_nodes, primary, strength, n_extra), n_obs, rng)
     te = transfer_entropy_matrix(pd.DataFrame(x, columns=[f's{i}' for i in range(n_nodes)]),
-                                 n_surrogates=n_surrogates, seed=seed).to_numpy()
+                                 n_surrogates=n_surrogates, seed=seed, edge_filter=edge_filter, fdr_q=fdr_q,
+                                 pvalue_method=pvalue_method).to_numpy()
     return graph_entropy(te, normalise='size')
 
 
@@ -130,6 +133,7 @@ def run_simulation_study(n_nodes_grid: Sequence[int] = (5, 10, 15, 20, 30),
                          primary: float = 0.4, n_extra: int = 2, n_obs: int = 288, n_surrogates: int = 20,
                          n_normal: int = 400, n_stressed: int = 150, pool_size: int = 200, n_splits: int = 200,
                          alpha_levels: Sequence[float] = (0.01, 0.05, 0.1), n_jobs: int = 1, seed: int = 0,
+                         edge_filter: str = 'quantile', fdr_q: float = 0.05, pvalue_method: str = 'empirical',
                          verbose: bool = True) -> dict:
     """
     For every network size N: simulate `n_normal` normal-regime windows and `n_stressed` stressed windows
@@ -142,7 +146,8 @@ def run_simulation_study(n_nodes_grid: Sequence[int] = (5, 10, 15, 20, 30),
     results = {'settings': {'n_nodes_grid': [int(n) for n in n_nodes_grid], 'strengths': strengths, 'primary': primary,
                             'n_extra': n_extra, 'n_obs': n_obs, 'n_surrogates': n_surrogates, 'n_normal': n_normal,
                             'n_stressed': n_stressed, 'pool_size': pool_size, 'n_splits': n_splits,
-                            'alpha_levels': [float(a) for a in alpha_levels], 'seed': seed},
+                            'alpha_levels': [float(a) for a in alpha_levels], 'seed': seed,
+                            'edge_filter': edge_filter, 'fdr_q': float(fdr_q), 'pvalue_method': pvalue_method},
                'by_n': {}}
     seeds = np.random.SeedSequence(seed)
     for n_nodes in n_nodes_grid:
@@ -150,7 +155,8 @@ def run_simulation_study(n_nodes_grid: Sequence[int] = (5, 10, 15, 20, 30),
         child = [int(s.generate_state(1)[0]) for s in seeds.spawn(len(jobs))]
         if verbose:
             print(f"[simulation] N={n_nodes}: {len(jobs)} windows of {n_obs} observations ...", flush=True)
-        H = Parallel(n_jobs=n_jobs)(delayed(_window_entropy)(int(n_nodes), primary, b, n_extra, n_obs, n_surrogates, s)
+        H = Parallel(n_jobs=n_jobs)(delayed(_window_entropy)(int(n_nodes), primary, b, n_extra, n_obs, n_surrogates, s,
+                                                             edge_filter, fdr_q, pvalue_method)
                                     for (b, _), s in zip(jobs, child))
         H = np.asarray(H, dtype=float)
         is_b = lambda b: np.array([jb == b for jb, _ in jobs])
@@ -190,8 +196,11 @@ def write_simulation_report(results: dict, path: str) -> str:
            f"- Normal regime: each series drives one other with coefficient {st['primary']:g} (concentrated flow).",
            f"- Stressed regime: each series additionally drives {st['n_extra']} further series with coefficient b "
            "(diffuse flow); b indexes the strength of the departure and b = 0 is the null.",
-           f"- Graphs: effective transfer entropy above the noise floor of {st['n_surrogates']} shuffles; entropy "
-           "normalised by log(N - 1). These are the settings used on the real data.",
+           f"- Graphs: effective transfer entropy above the noise floor of {st['n_surrogates']} shuffles ("
+           + ("each edge against the 95% quantile of its own shuffles" if st.get('edge_filter', 'quantile') == 'quantile'
+              else f"{st['edge_filter']} at {st.get('fdr_q', 0.05):g} across the edges of each graph, "
+                   f"{st.get('pvalue_method', 'empirical')} p-values")
+           + "); entropy normalised by log(N - 1). These are the settings used on the real data.",
            f"- Test: benchmark mean and critical value from a pool of {st['pool_size']} normal-regime windows; "
            f"{st['n_normal'] - st['pool_size']} further normal windows give the size and {st['n_stressed']} stressed "
            f"windows per strength give the power. Rates are averaged over {st['n_splits']} random choices of the pool; "
@@ -227,6 +236,7 @@ def write_simulation_report(results: dict, path: str) -> str:
     with open(path, 'w') as fh:
         fh.write("\n".join(out))
     print(f"[write_simulation_report] saved {path}")
+    export_latex(path)                     # the same tables in LaTeX, next to the report
     return path
 
 
@@ -285,4 +295,79 @@ def save_results(results: dict, path: str) -> str:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w') as fh:
         json.dump(results, fh, indent=1)
+    return path
+
+
+# ======================================================================================================================
+# Graph-level false-positive rate of the edge test (point: multiple testing across the n(n - 1) edges)
+# ======================================================================================================================
+
+def _null_window_edges(n_nodes: int, n_obs: int, phi: float, n_surrogates: int, edge_filter: str, fdr_q: float,
+                       pvalue_method: str, seed: int) -> int:
+    """Number of edges that survive the noise floor on n_nodes INDEPENDENT AR(1) series (no flow is real)."""
+    rng = np.random.default_rng(seed)
+    e = rng.standard_normal((n_obs + 100, n_nodes))
+    x = np.zeros_like(e)
+    for t in range(1, len(e)):
+        x[t] = phi * x[t - 1] + e[t]
+    te = transfer_entropy_matrix(pd.DataFrame(x[100:], columns=[f's{i}' for i in range(n_nodes)]),
+                                 n_surrogates=n_surrogates, seed=seed, edge_filter=edge_filter, fdr_q=fdr_q,
+                                 pvalue_method=pvalue_method).to_numpy()
+    off = ~np.eye(n_nodes, dtype=bool)
+    return int((te[off] > 0).sum())
+
+
+def null_edge_rates(configs: Sequence[dict], n_nodes: int = 12, n_obs: int = 288, n_windows: int = 200,
+                    phis: Sequence[float] = (0.0, 0.5), n_jobs: int = 1, seed: int = 0, verbose: bool = True) -> list:
+    """
+    Graph-level false positives of the edge test: on windows of `n_nodes` independent series (white noise, and
+    AR(1) with coefficient phi, since the real series are persistent), every surviving edge is spurious. For each
+    configuration {'n_surrogates', 'edge_filter', 'fdr_q', 'pvalue_method'} reports the mean number of spurious
+    edges per graph, the per-edge false-positive rate and the share of graphs with at least one spurious edge
+    (the family-wise error rate). The per-edge rule at the 95% quantile should give about 5% of the
+    n(n - 1) edges; FDR and Bonferroni should keep the share of graphs with any edge near (or below) their level.
+    """
+    m = n_nodes * (n_nodes - 1)
+    rows = []
+    for cfg in configs:
+        cfg = {'n_surrogates': 20, 'edge_filter': 'quantile', 'fdr_q': 0.05, 'pvalue_method': 'empirical', **cfg}
+        for phi in phis:
+            edges = np.asarray(Parallel(n_jobs=n_jobs)(
+                delayed(_null_window_edges)(n_nodes, n_obs, float(phi), int(cfg['n_surrogates']), cfg['edge_filter'],
+                                            float(cfg['fdr_q']), cfg['pvalue_method'], seed + i)
+                for i in range(n_windows)), dtype=float)
+            row = {**cfg, 'phi': float(phi), 'n_nodes': n_nodes, 'n_obs': n_obs, 'n_windows': n_windows,
+                   'possible_edges': m, 'mean_edges': float(edges.mean()), 'per_edge_rate': float(edges.mean() / m),
+                   'share_graphs_with_edge': float((edges > 0).mean()), 'max_edges': int(edges.max())}
+            rows.append(row)
+            if verbose:
+                print(f"[null_edge_rates] S={cfg['n_surrogates']}, {cfg['edge_filter']}"
+                      f"{'' if cfg['edge_filter'] == 'quantile' else ' ' + format(cfg['fdr_q'], 'g')}, "
+                      f"{cfg['pvalue_method']}, phi={phi:g}: {row['mean_edges']:.2f} spurious edges per graph of {m} "
+                      f"({row['per_edge_rate']:.3%}), {row['share_graphs_with_edge']:.1%} of graphs with any edge",
+                      flush=True)
+    return rows
+
+
+def write_null_edge_report(rows: list, path: str) -> str:
+    out = ["# Edge test -- false positives on independent series", "",
+           f"Each row builds {rows[0]['n_windows']} graphs of {rows[0]['n_nodes']} independent series "
+           f"({rows[0]['n_obs']} observations each, AR(1) with coefficient phi), so every surviving edge is spurious. "
+           f"A graph has {rows[0]['possible_edges']} possible directed edges.", "",
+           "| shuffles | edge test | level | p-values | phi | spurious edges per graph | per-edge rate | "
+           "graphs with any edge | most edges in a graph |", "|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        level = '95% quantile' if r['edge_filter'] == 'quantile' else f"{r['fdr_q']:g}"
+        out.append(f"| {r['n_surrogates']} | {r['edge_filter']} | {level} | {r['pvalue_method']} | {r['phi']:g} | "
+                   f"{r['mean_edges']:.2f} | {r['per_edge_rate']:.2%} | {r['share_graphs_with_edge']:.1%} | "
+                   f"{r['max_edges']} |")
+    out += ["", "With the per-edge rule every edge is screened at 5%, so about 5% of the possible edges survive by "
+            "chance. Benjamini-Hochberg controls the expected share of false edges among those kept; when no edge "
+            "is real that is the probability of keeping any edge. With empirical p-values the smallest attainable "
+            "p-value is 1 / (shuffles + 1), which limits how many edges FDR or Bonferroni can ever keep.", ""]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, 'w') as fh:
+        fh.write('\n'.join(out))
+    print(f"[write_null_edge_report] saved {path}")
+    export_latex(path)                     # the same tables in LaTeX, next to the report
     return path

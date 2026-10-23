@@ -205,13 +205,26 @@ NETWORK_CONTROLS = ('density', 'total_edge_weight')
 STATE_CONTROLS = ('scaled_drawdown',)          # the variable the crash state is defined from
 VOLATILITY_CONTROL = 'realised_volatility'     # plain market volatility, a competitor of the network statistics
 FORECAST_CONTROL = 'tgnn_probability'          # log-odds of the crash probability predicted by the TGNN
+# Competitors of T: each is tested alone, with T, and in both "added to" directions; none is ever a control.
+# {name in Z: (design key, label)}. The TGNN keeps its original design keys ('fc', 'H_plus_fc').
+# The te_* statistics are simple summaries of the same effective transfer-entropy graph as T
+# (NetworkModel.te_network_statistics): they ask whether the ENTROPY of the graph matters, or any summary would do.
+COMPETITORS = {FORECAST_CONTROL: ('fc', 'TGNN'),
+               'te_density': ('te_density', 'TE density'),
+               'te_total': ('te_total', 'total TE'),
+               'te_average': ('te_average', 'average TE'),
+               'te_concentration': ('te_concentration', 'TE concentration')}
+NETWORK_COMPETITORS = tuple(label for key, (_, label) in COMPETITORS.items() if key != FORECAST_CONTROL)
 # The seven models built from the statistic T, the spectral radius rho and the market's current drawdown
 # (each alone, every pair, all three), and three with the market's realised volatility (alone, with T, with rho).
 # Keys are the design names used in the report dictionaries; a model is absent when its inputs were not supplied.
 MODEL_LABELS = {'H': 'T', 'rho': 'rho', 'state': 'drawdown', 'vol': 'volatility', 'combined': 'T + rho',
                 'H_plus_state': 'T + drawdown', 'rho_plus_state': 'rho + drawdown',
                 'combined_plus_state': 'T + rho + drawdown', 'H_plus_vol': 'T + volatility',
-                'rho_plus_vol': 'rho + volatility', 'fc': 'TGNN', 'H_plus_fc': 'T + TGNN'}
+                'rho_plus_vol': 'rho + volatility', 'fc': 'TGNN', 'H_plus_fc': 'T + TGNN',
+                **{design: label for key, (design, label) in COMPETITORS.items() if key != FORECAST_CONTROL},
+                **{f'H_plus_{design}': f'T + {label}' for key, (design, label) in COMPETITORS.items()
+                   if key != FORECAST_CONTROL}}
 # (variable added, what the model already contains, baseline design, challenger design)
 INCREMENTS = [('T', 'rho', 'rho', 'combined'), ('T', 'drawdown', 'state', 'H_plus_state'),
               ('T', 'rho + drawdown', 'rho_plus_state', 'combined_plus_state'),
@@ -221,7 +234,9 @@ INCREMENTS = [('T', 'rho', 'rho', 'combined'), ('T', 'drawdown', 'state', 'H_plu
               ('drawdown', 'T + rho', 'combined', 'combined_plus_state'),
               ('T', 'volatility', 'vol', 'H_plus_vol'), ('rho', 'volatility', 'vol', 'rho_plus_vol'),
               ('volatility', 'T', 'H', 'H_plus_vol'), ('volatility', 'rho', 'rho', 'rho_plus_vol'),
-              ('T', 'TGNN', 'fc', 'H_plus_fc'), ('TGNN', 'T', 'H', 'H_plus_fc')]
+              ('T', 'TGNN', 'fc', 'H_plus_fc'), ('TGNN', 'T', 'H', 'H_plus_fc')] + \
+             [inc for key, (design, label) in COMPETITORS.items() if key != FORECAST_CONTROL
+              for inc in (('T', label, design, f'H_plus_{design}'), (label, 'T', 'H', f'H_plus_{design}'))]
 
 
 def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n_bootstrap: int = 1000,
@@ -259,9 +274,9 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
     state_names = [name for name in control_names if name in STATE_CONTROLS]
     has_state = len(state_names) > 0
     has_vol = VOLATILITY_CONTROL in control_names
-    has_fc = FORECAST_CONTROL in control_names
-    # the TGNN probability is a competitor, never part of the "all controls" set
-    control_names = [name for name in control_names if name != FORECAST_CONTROL]
+    competitors = [name for name in COMPETITORS if name in control_names]
+    # the competitors (TGNN probability, simple graph statistics) are never part of the "all controls" set
+    control_names = [name for name in control_names if name not in COMPETITORS]
     if verbose:
         dropped = int((~ok_f).sum() + (~ok_s).sum())
         if dropped:
@@ -299,10 +314,10 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
                 d['vol'] = vol.reshape(-1, 1)
                 d['H_plus_vol'] = np.column_stack([T[m], vol])
                 d['rho_plus_vol'] = np.column_stack([rho[m], vol])
-            if has_fc:
-                fc = Z[FORECAST_CONTROL][m]
-                d['fc'] = fc.reshape(-1, 1)
-                d['H_plus_fc'] = np.column_stack([T[m], fc])
+            for name in competitors:
+                design, values = COMPETITORS[name][0], Z[name][m]
+                d[design] = values.reshape(-1, 1)
+                d[f'H_plus_{design}'] = np.column_stack([T[m], values])
             return d
         X_f, X_s = designs(T_f, rho_f, Z_f, mf), designs(T_s, rho_s, Z_s, ms)
         fitted = {name: _fit_logreg(X, y_f) for name, X in X_f.items()}
@@ -334,7 +349,8 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
             'coef_combined': {name: float(c) for name, c in zip(['rho', 'T'], clf_combined[-1].coef_[0])}
             if clf_combined is not None else None,
             # out-of-sample outcomes and predicted probabilities, so that walk-forward folds can be pooled
-            'oos': {'y': y_s, 'prob': {name: e['prob'] for name, e in evals.items()}},
+            # (index: position of each scored window in the score block, to map the probabilities back to windows)
+            'oos': {'y': y_s, 'prob': {name: e['prob'] for name, e in evals.items()}, 'index': np.flatnonzero(ms)},
         }
         if verbose:
             d, a_ = report[k]['incremental_H_given_rho'], report[k]['auc']
