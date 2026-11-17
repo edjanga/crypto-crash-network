@@ -33,8 +33,10 @@ What is validated here (run_full_precrash_validation)
 Check 4 (incremental value over the correlation spectral radius) is in
 IncrementalPredictiveValue.py.
 
-The Dirichlet simulations at the bottom of this file illustrate the mechanism (entropy rises
-as flow becomes more uniform). They do not validate the test above and are not run by default.
+Calibration (calibration_curve, false_alarm_runs): the critical values are empirical quantiles of a
+reference set of earlier normal windows, so validity is assessed empirically on held-out normal
+windows -- uniform p-values, size equal to alpha on a fine grid of levels -- not derived from a
+distributional assumption.
 """
 
 import os
@@ -44,37 +46,8 @@ import numpy as np
 import plotly.graph_objects as go
 from NetworkAnalysisTools.DisplayNames import T_HTML
 from plotly.subplots import make_subplots
-from scipy import stats as sp_stats
 from sklearn.metrics import roc_auc_score
 import torch
-
-
-# ======================================================================================
-# Graph entropy
-# ======================================================================================
-
-def graph_entropy(te_matrix: np.ndarray) -> float:
-    """
-    H(G) = mean over nodes with positive outflow of the normalised Shannon entropy of the
-    node's outgoing-flow distribution: -sum_j p_ij log p_ij / log d_i, with d_i the number of
-    targets with p_ij > 0 (a node with d_i <= 1 contributes 0). H is in [0, 1].
-    """
-    te = te_matrix.copy().astype(float)
-    np.fill_diagonal(te, 0.0)
-    out_flow = te.sum(axis=1)
-    v_plus = np.where(out_flow > 0)[0]
-    if len(v_plus) == 0:
-        return float('nan')
-    node_entropies = np.zeros(len(v_plus))
-    for idx, i in enumerate(v_plus):
-        p_i = te[i] / out_flow[i]
-        d_i = int((p_i > 0).sum())
-        if d_i <= 1:
-            node_entropies[idx] = 0.0
-            continue
-        p_nonzero = p_i[p_i > 0]
-        node_entropies[idx] = -np.sum(p_nonzero * np.log(p_nonzero)) / np.log(d_i)
-    return float(node_entropies.mean())
 
 
 # ======================================================================================
@@ -132,37 +105,65 @@ def empirical_pvalue(T: np.ndarray, null_distribution: np.ndarray) -> np.ndarray
 MIN_POOL = 30      # fewest normal windows a rolling benchmark may be built on
 
 
+def post_crash_mask(labels: np.ndarray, exclusion: int) -> np.ndarray:
+    """
+    True for the windows that come within `exclusion` windows AFTER a crash window (label 1), in time order. Each
+    flag only uses labels of EARLIER windows, so it is known when the window enters a reference set.
+    """
+    labels = np.asarray(labels)
+    out = np.zeros(len(labels), dtype=bool)
+    if exclusion <= 0 or not len(labels):
+        return out
+    crash = np.flatnonzero(labels == 1)
+    for q in crash:
+        out[q + 1:q + 1 + exclusion] = True
+    return out & (labels != 1)
+
+
 def normal_benchmark(H_ref: np.ndarray, labels_ref: np.ndarray, H_eval: np.ndarray, labels_eval: np.ndarray,
-                     alpha_levels: Sequence[float], window: Optional[int] = None) -> dict:
+                     alpha_levels: Sequence[float], window: Optional[int] = None, exclusion: int = 0,
+                     recovery: int = 24) -> dict:
     """
     The normal-regime benchmark of the test, for every evaluation window:
 
-        centre_t  = H_bar^N_t                       mean entropy of the normal windows in the pool
-        T_t       = H_t - centre_t                  the PreCrash statistic
-        crit_t(a) = F_{0,t}^{-1}(1 - a)             upper a-quantile of (H - centre_t) over the pool
-        p_t       = share of the pool with H >= H_t (with the +1 correction)
+        centre_t  = H_bar^N_t                       mean entropy of the normal windows in the reference set N_t
+        T_t       = H_t - centre_t                  the Crash statistic
+        crit_t(a) = F_{0,t}^{-1}(1 - a)             upper a-quantile of (H - centre_t) over N_t
+        p_t       = share of N_t with H >= H_t (with the +1 correction)
 
-    window=None  (fixed benchmark): the pool is every normal window of the reference block, the same
-                 for all t -- H_bar^N and F_0 are estimated once.
-    window=R     (rolling benchmark): the pool is the normal windows among the R windows immediately
-                 BEFORE t, taken from the reference block followed by the evaluation block in time
-                 order. A window's label (the crash state one step after its last input) is observed
-                 by the time the next window is evaluated, so the pool uses nothing from t onwards.
-                 A slow drift in the level of entropy is absorbed by the pool instead of turning into
-                 false alarms. If fewer than MIN_POOL normal windows fall in the last R, the pool is
-                 extended backwards until it has MIN_POOL.
+    window=None  (fixed benchmark): N_t is every normal window of the reference block, the same for all t --
+                 H_bar^N and F_0 are estimated once.
+    window=R     (rolling benchmark): N_t is the normal windows among the R windows immediately BEFORE t, taken
+                 from the reference block followed by the evaluation block in time order. A window's label (the
+                 crash state one step after its last input) is observed by the time the next window is
+                 evaluated, so N_t uses nothing from t onwards. A window ENTERS N_t once it is older than t and
+                 labelled normal, and LEAVES it once it is more than R windows old. A slow drift in the level of
+                 entropy is absorbed by N_t instead of turning into false alarms. If fewer than MIN_POOL normal
+                 windows fall in the last R, N_t is extended backwards until it has MIN_POOL.
+    exclusion=E  normal windows that come within E windows after a crash window never enter N_t (they are normal
+                 by label but the market is still recovering). 0 = no exclusion. The flag uses earlier labels only.
+    recovery     length (in windows) of the post-crash period counted by the diagnostic `pool_post_crash`.
 
     H_ref / H_eval must be in time order, the reference block first.
-    Returns {'T', 'centre', 'crit': {alpha: array}, 'p_value', 'pool_size'} (arrays over the evaluation windows).
+    Returns arrays over the evaluation windows: 'T', 'centre', 'crit' ({alpha: array}), 'p_value', 'pool_size'
+    (|N_t|), 'pool_span' (age in windows of the oldest member of N_t) and 'pool_post_crash' (share of N_t within
+    `recovery` windows after a crash).
     """
     H_ref, H_eval = np.asarray(H_ref, dtype=float), np.asarray(H_eval, dtype=float)
     labels_ref, labels_eval = np.asarray(labels_ref), np.asarray(labels_eval)
-    n_eval = len(H_eval)
+    n_eval, n_ref = len(H_eval), len(H_ref)
     alphas = [float(a) for a in alpha_levels]
-    centre, p_value, pool_size = np.full(n_eval, np.nan), np.full(n_eval, np.nan), np.zeros(n_eval, dtype=int)
+    centre, p_value = np.full(n_eval, np.nan), np.full(n_eval, np.nan)
+    pool_size, pool_span, pool_post = np.zeros(n_eval, dtype=int), np.full(n_eval, np.nan), np.full(n_eval, np.nan)
     crit = {a: np.full(n_eval, np.nan) for a in alphas}
-    ref_pool = H_ref[(labels_ref == 0) & np.isfinite(H_ref)]
+    H_all = np.r_[H_ref, H_eval]
+    labels_all = np.r_[labels_ref, labels_eval]
+    excluded = post_crash_mask(labels_all, int(exclusion))
+    recovering = post_crash_mask(labels_all, int(recovery))
+    normal_all = (labels_all == 0) & np.isfinite(H_all) & ~excluded
     if window is None:
+        ref_idx = np.flatnonzero(normal_all[:n_ref])
+        ref_pool = H_all[ref_idx]
         if len(ref_pool) < MIN_POOL:
             raise RuntimeError(f"Only {len(ref_pool)} normal windows in the reference block -- too few for a quantile.")
         centre[:] = ref_pool.mean()
@@ -170,11 +171,10 @@ def normal_benchmark(H_ref: np.ndarray, labels_ref: np.ndarray, H_eval: np.ndarr
             crit[a][:] = np.quantile(ref_pool - ref_pool.mean(), 1 - a)
         p_value = empirical_pvalue(H_eval, ref_pool)
         pool_size[:] = len(ref_pool)
+        pool_span[:] = n_ref + np.arange(n_eval) - ref_idx.min()
+        pool_post[:] = recovering[ref_idx].mean()
     else:
-        H_all = np.r_[H_ref, H_eval]
-        normal_all = (np.r_[labels_ref, labels_eval] == 0) & np.isfinite(H_all)
         normal_positions = np.flatnonzero(normal_all)
-        n_ref = len(H_ref)
         for j in range(n_eval):
             pos = n_ref + j
             pool_idx = normal_positions[(normal_positions >= pos - window) & (normal_positions < pos)]
@@ -184,15 +184,17 @@ def normal_benchmark(H_ref: np.ndarray, labels_ref: np.ndarray, H_eval: np.ndarr
                 continue                                           # not enough history yet: no test at t
             pool = H_all[pool_idx]
             centre[j], pool_size[j] = pool.mean(), len(pool)
+            pool_span[j], pool_post[j] = pos - pool_idx.min(), recovering[pool_idx].mean()
             for a in alphas:
                 crit[a][j] = np.quantile(pool, 1 - a) - centre[j]
             if np.isfinite(H_eval[j]):
                 p_value[j] = (1.0 + np.sum(pool >= H_eval[j])) / (len(pool) + 1.0)
-    return {'T': H_eval - centre, 'centre': centre, 'crit': crit, 'p_value': p_value, 'pool_size': pool_size}
+    return {'T': H_eval - centre, 'centre': centre, 'crit': crit, 'p_value': p_value, 'pool_size': pool_size,
+            'pool_span': pool_span, 'pool_post_crash': pool_post}
 
 
 def statistic_for_block(H: np.ndarray, labels: np.ndarray, H_before: np.ndarray, labels_before: np.ndarray,
-                        window: Optional[int], fixed_centre: float) -> np.ndarray:
+                        window: Optional[int], fixed_centre: float, exclusion: int = 0) -> np.ndarray:
     """
     T for a block of windows OTHER than the evaluation block (e.g. the training / validation blocks
     used to fit the incremental-value models), centred the same way as the test statistic:
@@ -203,7 +205,7 @@ def statistic_for_block(H: np.ndarray, labels: np.ndarray, H_before: np.ndarray,
     H = np.asarray(H, dtype=float)
     if window is None:
         return H - fixed_centre
-    return normal_benchmark(H_before, labels_before, H, labels, (), window=window)['T']
+    return normal_benchmark(H_before, labels_before, H, labels, (), window=window, exclusion=exclusion)['T']
 
 
 def _rejections(bench: dict) -> Dict[float, np.ndarray]:
@@ -257,6 +259,78 @@ def assess_size(bench: dict, labels: np.ndarray, block_len: int = 1, n_block_boo
         out[a] = {'critical_value': c, 'size': float(r.mean()), 'size_ci': ci,
                   'alpha_in_ci': bool(ci[0] <= a <= ci[1]), 'n_normal': int(normal.sum())}
     return out
+
+
+# ======================================================================================
+# Check 1b -- Calibration: is the test valid at every level, and how do false alarms arrive?
+# ======================================================================================
+# The critical values are empirical quantiles of a reference set of earlier normal windows, so there is no
+# distributional result that guarantees level-alpha control: validity is ASSESSED, on held-out normal windows. A
+# valid test has p-values that are uniform on normal windows, i.e. its rejection rate equals alpha at EVERY level,
+# not only at the three reported ones. Normality of T plays no role.
+
+CALIBRATION_GRID = (0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3)
+
+
+def calibration_curve(p_values: np.ndarray, labels: np.ndarray, grid: Sequence[float] = CALIBRATION_GRID,
+                      block_len: int = 1, n_boot: int = 500, n_bins: int = 10, seed: int = 0) -> dict:
+    """
+    Calibration of the test on NORMAL evaluation windows (label 0 with a p-value):
+      grid       per level a: empirical rejection rate P(p <= a) with its moving-block-bootstrap 95% interval
+                 (consecutive windows overlap) and whether a lies inside it
+      ks         Kolmogorov-Smirnov distance between the p-values and the uniform distribution (sup |F_n(u) - u|);
+                 its usual p-value assumes independent draws and is NOT reported
+      hist       counts of the p-values in `n_bins` equal bins of [0, 1] (each should hold n / n_bins)
+    Rejecting when p <= a is the p-value form of the rule T > crit(a); the two differ only through the
+    interpolation of the empirical quantile.
+    """
+    p, labels = np.asarray(p_values, dtype=float), np.asarray(labels)
+    pn = p[(labels == 0) & np.isfinite(p)]
+    out = {'n': int(len(pn)), 'grid': [], 'ks': float('nan'), 'hist': [], 'n_bins': int(n_bins)}
+    if len(pn) < 2:
+        return out
+    for a in grid:
+        r = (pn <= a).astype(float)
+        ci = block_bootstrap_ci(r, np.mean, block_len, n_boot=n_boot, seed=seed)
+        out['grid'].append({'alpha': float(a), 'size': float(r.mean()), 'ci': [float(ci[0]), float(ci[1])],
+                            'alpha_in_ci': bool(ci[0] <= a <= ci[1])})
+    srt = np.sort(pn)
+    n = len(srt)
+    out['ks'] = float(max(np.max(np.arange(1, n + 1) / n - srt), np.max(srt - np.arange(n) / n)))
+    out['hist'] = np.histogram(pn, bins=n_bins, range=(0.0, 1.0))[0].astype(int).tolist()
+    return out
+
+
+def false_alarm_runs(reject: np.ndarray, labels: np.ndarray, steps_per_day: float = 24.0,
+                     blocks: Optional[np.ndarray] = None) -> dict:
+    """
+    How false alarms ARRIVE on normal windows (label 0), in time order. Windows overlap, so rejections come in
+    runs; what a user of the test experiences is the number of alarm runs, not the rejection rate.
+      rate              share of normal windows rejected (the empirical size)
+      alarms_per_day    rejected normal windows per day of normal windows
+      runs              number of runs of consecutive rejected normal windows (a run never crosses a block)
+      runs_per_week     runs per week of normal windows
+      mean_run / max_run   length of the runs, in windows
+    """
+    reject, labels = np.asarray(reject, dtype=bool), np.asarray(labels)
+    normal = labels == 0
+    blocks = np.zeros(len(reject), dtype=int) if blocks is None else np.asarray(blocks)
+    alarm = reject & normal
+    lengths, current, n = [], 0, len(alarm)
+    for i in range(n):
+        if not alarm[i]:
+            current = 0
+            continue
+        current += 1
+        if i + 1 == n or not alarm[i + 1] or blocks[i + 1] != blocks[i]:
+            lengths.append(current)
+            current = 0
+    n_normal = int(normal.sum())
+    days = n_normal / steps_per_day if steps_per_day else float('nan')
+    return {'n_normal': n_normal, 'rate': float(alarm.sum() / n_normal) if n_normal else float('nan'),
+            'alarms_per_day': float(alarm.sum() / days) if days else float('nan'),
+            'runs': int(len(lengths)), 'runs_per_week': float(len(lengths) / days * 7) if days else float('nan'),
+            'mean_run': float(np.mean(lengths)) if lengths else 0.0, 'max_run': int(max(lengths)) if lengths else 0}
 
 
 # ======================================================================================
@@ -332,7 +406,7 @@ def assess_power(bench: dict, horizon_targets: Dict[int, dict], n_boot: int = 10
 def assess_forecast_content(network_model_obj, loader, normal_loader, T: np.ndarray,
                             horizon_targets: Dict[int, dict], alpha_levels: Sequence[float] = (0.01, 0.05, 0.1),
                             window: Optional[int] = None, seed: int = 0, verbose: bool = True,
-                            n_samples: int = 30, mc_dropout_p: Optional[float] = None) -> dict:
+                            n_samples: int = 30, mc_dropout_p: Optional[float] = None, exclusion: int = 0) -> dict:
     """
     Does the forecast add anything over the last observed graph?
 
@@ -362,7 +436,7 @@ def assess_forecast_content(network_model_obj, loader, normal_loader, T: np.ndar
         comparison = 'persistence'
         H_ref = network_model_obj.realised_entropy(normal_loader, which='last_input')
         H_eval = network_model_obj.realised_entropy(loader, which='last_input')
-    bench = normal_benchmark(H_ref, ref_labels, H_eval, eval_labels, alpha_levels, window=window)
+    bench = normal_benchmark(H_ref, ref_labels, H_eval, eval_labels, alpha_levels, window=window, exclusion=exclusion)
     T_pers = bench['T']
     ok = np.isfinite(T) & np.isfinite(T_pers)
     corr = float(np.corrcoef(T[ok], T_pers[ok])[0, 1]) \
@@ -399,7 +473,7 @@ def assess_robustness(network_model_obj, loader, normal_loader, horizon_targets:
                       mc_dropout_p_grid: Tuple[Optional[float], ...] = (None, 0.1, 0.2, 0.3, 0.4),
                       n_samples_grid: Tuple[int, ...] = (15, 30, 50),
                       alpha_levels: Sequence[float] = (0.01, 0.05, 0.1), horizon: Optional[int] = None,
-                      window: Optional[int] = None) -> List[dict]:
+                      window: Optional[int] = None, exclusion: int = 0) -> List[dict]:
     """
     Re-runs the test under a grid of inference settings (dropout override p, number of MC
     passes M). At every cell the benchmark is RE-ESTIMATED with the same (p, M), so the statistic
@@ -413,7 +487,7 @@ def assess_robustness(network_model_obj, loader, normal_loader, horizon_targets:
         for M in n_samples_grid:
             H_ref, labels_ref, _ = _entropy_and_labels(network_model_obj, normal_loader, M, p)
             H, labels, _ = _entropy_and_labels(network_model_obj, loader, M, p)
-            bench = normal_benchmark(H_ref, labels_ref, H, labels, alpha_levels, window=window)
+            bench = normal_benchmark(H_ref, labels_ref, H, labels, alpha_levels, window=window, exclusion=exclusion)
             T, reject = bench['T'], _rejections(bench)
             normal = np.isfinite(T) & (labels == 0)
             onset = tgt['eligible'] & (tgt['y'] == 1) & np.isfinite(T)
@@ -434,7 +508,7 @@ def run_full_precrash_validation(network_model_obj, loader, normal_loader=None,
                                  alpha_levels: Sequence[float] = (0.01, 0.05, 0.1),
                                  horizons_steps: Tuple[int, ...] = (1, 2, 3),
                                  n_samples: int = 30, mc_dropout_p: Optional[float] = None,
-                                 benchmark_window: Optional[int] = None,
+                                 benchmark_window: Optional[int] = None, benchmark_exclusion: int = 0,
                                  mc_dropout_p_grid: Tuple[Optional[float], ...] = (None, 0.1, 0.2, 0.3, 0.4),
                                  n_samples_grid: Tuple[int, ...] = (15, 30, 50),
                                  M_values: Tuple[int, ...] = (5, 10, 20, 30, 50, 80),
@@ -450,6 +524,8 @@ def run_full_precrash_validation(network_model_obj, loader, normal_loader=None,
     benchmark_window: None = fixed benchmark (H_bar^N and F_0 estimated once on the normal windows
         of `normal_loader`); R = rolling benchmark over the R windows before each evaluation window
         (see normal_benchmark).
+    benchmark_exclusion: normal windows within this many windows after a crash window never enter the reference
+        set (see normal_benchmark); 0 = none.
     n_samples, mc_dropout_p: inference settings of the reported statistic.
     block_len: block length of the size bootstrap (default: the purge gap, i.e. L + label horizon).
         Power intervals resample crash episodes instead.
@@ -460,13 +536,15 @@ def run_full_precrash_validation(network_model_obj, loader, normal_loader=None,
     report: dict = {'settings': {'alpha_levels': alpha_levels, 'horizons_steps': tuple(horizons_steps),
                                  'n_samples': n_samples, 'mc_dropout_p': mc_dropout_p, 'block_len': block_len,
                                  'n_block_boot': n_block_boot, 'benchmark_window': benchmark_window,
+                                 'benchmark_exclusion': int(benchmark_exclusion),
                                  'entropy_top_k': getattr(network_model_obj, 'entropy_top_k', None),
                                  'statistic_source': getattr(network_model_obj, 'statistic_source', 'forecast')}}
 
     torch.manual_seed(seed)
     H_ref, labels_ref, _ = _entropy_and_labels(network_model_obj, normal_loader, n_samples, mc_dropout_p)
     H, labels, out = _entropy_and_labels(network_model_obj, loader, n_samples, mc_dropout_p)
-    bench = normal_benchmark(H_ref, labels_ref, H, labels, alpha_levels, window=benchmark_window)
+    bench = normal_benchmark(H_ref, labels_ref, H, labels, alpha_levels, window=benchmark_window,
+                             exclusion=benchmark_exclusion)
     T, reject = bench['T'], _rejections(bench)
     null = H_ref[(labels_ref == 0) & np.isfinite(H_ref)]
     null = null - null.mean()
@@ -496,7 +574,8 @@ def run_full_precrash_validation(network_model_obj, loader, normal_loader=None,
         print("[3/5] Forecast content ...")
     report['forecast_content'] = assess_forecast_content(network_model_obj, loader, normal_loader, T, targets,
                                                          alpha_levels, benchmark_window, seed, verbose,
-                                                         n_samples=n_samples, mc_dropout_p=mc_dropout_p)
+                                                         n_samples=n_samples, mc_dropout_p=mc_dropout_p,
+                                                         exclusion=benchmark_exclusion)
     if verbose:
         print("[4/5] MC convergence ...")
     report['mc_convergence'] = assess_mc_convergence(network_model_obj, loader, M_values=M_values,
@@ -505,7 +584,8 @@ def run_full_precrash_validation(network_model_obj, loader, normal_loader=None,
         print("[5/5] Robustness to inference settings ...")
     report['robustness'] = assess_robustness(network_model_obj, loader, normal_loader, targets,
                                              mc_dropout_p_grid=mc_dropout_p_grid, n_samples_grid=n_samples_grid,
-                                             alpha_levels=alpha_levels, window=benchmark_window)
+                                             alpha_levels=alpha_levels, window=benchmark_window,
+                                             exclusion=benchmark_exclusion)
     return report
 
 
@@ -736,88 +816,64 @@ def plot_full_validation_report(report: dict, outdir: str = './figures',
 
 def plot_null_diagnostics(report: dict, outdir: str = './figures', null_distribution: Optional[np.ndarray] = None,
                           filename: str = 'precrash_null_diagnostics.pdf') -> go.Figure:
+    """
+    The statistic under H0 and the calibration of the test, from the NORMAL evaluation windows:
+      left    empirical CDF of T with the pooled critical values (dotted)
+      middle  histogram of the p-values (a valid test gives a flat histogram; dashed line = uniform)
+      right   empirical size against the nominal level on a fine grid of levels with 95% moving-block-bootstrap
+              intervals (a valid test lies on the diagonal)
+    The middle and right panels need report['calibration'] (calibration_curve) or, failing that,
+    report['benchmark']['p_value'] and report['statistic']['labels']; without p-values only the left panel is drawn.
+    Normality of T is not checked: the critical values are empirical quantiles, so it plays no role in validity.
+    """
     os.makedirs(outdir, exist_ok=True)
     T = np.sort(np.asarray(report['empirical_null'] if null_distribution is None else null_distribution, dtype=float))
     T = T[np.isfinite(T)]
     n = len(T)
     if n < 3:
         raise ValueError(f"plot_null_diagnostics needs at least 3 finite null values, got {n}")
-    probs = (np.arange(1, n + 1) - 0.5) / n
-    t_df, t_loc, t_scale = sp_stats.t.fit(T)
-    panels = [('Normal', sp_stats.norm.ppf(probs, loc=T.mean(), scale=T.std(ddof=1))),
-              #(f'Student-t ({t_df:.1f} d.f.)' if t_df < 200 else 'Student-t',
-               #sp_stats.t.ppf(probs, t_df, loc=t_loc, scale=t_scale))
-              ]
-    num_cols = len(panels)
-    if num_cols == 1:
-        row2_specs = [{'colspan': 1}]
-        col_widths = None
-    else:
-        row2_specs = [{}] * num_cols
-    specs = [[{'colspan': num_cols}] + [None] * (num_cols - 1), row2_specs]
-    titles = ['Empirical CDF of \U0001d4af under H<sub>0</sub>'] + [p[0] for p in panels]
-
-    fig = make_subplots(rows=2, cols=num_cols, specs=specs, subplot_titles=titles, vertical_spacing=0.14,
-                        horizontal_spacing=0.1 if num_cols > 1 else 0.0)
-    # fig = make_subplots(rows=2, cols=2, specs=[[{'colspan': 2}, None], [{}] * 2],
-    #                     subplot_titles=['Empirical CDF of \U0001d4af under H<sub>0</sub>'] + [p[0] for p in panels],
-    #                     vertical_spacing=0.14, horizontal_spacing=0.1)
+    cal = report.get('calibration')
+    if cal is None and report.get('benchmark') is not None and report.get('statistic') is not None:
+        cal = calibration_curve(report['benchmark']['p_value'], report['statistic']['labels'],
+                                block_len=int(report.get('settings', {}).get('block_len') or 1), n_boot=200)
+    has_cal = bool(cal and cal.get('grid'))
+    n_cols = 3 if has_cal else 1
+    titles = ['Empirical CDF of \U0001d4af under H<sub>0</sub>'] + (
+        ['Distribution of p-values under H<sub>0</sub>', 'Empirical against nominal size'] if has_cal else [])
+    fig = make_subplots(rows=1, cols=n_cols, subplot_titles=titles, horizontal_spacing=0.09)
     fig.add_trace(go.Scatter(x=T, y=np.arange(1, n + 1) / n, mode='lines', line=dict(color=_BLUE, width=2.5)),
                   row=1, col=1)
     for a in report.get('settings', {}).get('alpha_levels', ()):
         fig.add_vline(x=critical_value(T, a), line=dict(color='black', dash='dot', width=1),
                       annotation=dict(text=f'α={a:g}', font=dict(size=10)), row=1, col=1)
-    fig.update_xaxes(title_text='\U0001d4af statistic (under H<sub>0</sub>)', row=1, col=1)
+    fig.update_xaxes(title_text='\U0001d4af (normal windows)', row=1, col=1)
     fig.update_yaxes(title_text='F(\U0001d4af)', range=[0, 1.02], row=1, col=1)
-    for c, (_, q) in enumerate(panels, start=1):
-        lo, hi = float(min(q.min(), T.min())), float(max(q.max(), T.max()))
-        fig.add_trace(go.Scatter(x=[lo, hi], y=[lo, hi], mode='lines',
-                                 line=dict(color='black', dash='dash', width=1.5)), row=2, col=c)
-        fig.add_trace(go.Scatter(x=q, y=T, mode='markers', marker=dict(color=_RED, size=5)), row=2, col=c)
-        fig.update_xaxes(title_text='Theoretical quantiles', row=2, col=c)
-    fig.update_yaxes(title_text='Empirical quantiles', row=2, col=1)
+    if has_cal:
+        counts, n_bins = cal['hist'], cal['n_bins']
+        width = 1.0 / n_bins
+        fig.add_trace(go.Bar(x=[(i + 0.5) * width for i in range(n_bins)], y=counts, width=width * 0.95,
+                             marker=dict(color=_BLUE, opacity=0.75)), row=1, col=2)
+        fig.add_hline(y=cal['n'] / n_bins, line=dict(color='black', dash='dash', width=1.5), row=1, col=2)
+        fig.update_xaxes(title_text='p-value', range=[0, 1], row=1, col=2)
+        fig.update_yaxes(title_text='windows', row=1, col=2)
+        g = cal['grid']
+        x, y = [r['alpha'] for r in g], [r['size'] for r in g]
+        top = max([r['ci'][1] for r in g] + x) * 1.08
+        fig.add_trace(go.Scatter(x=[0, top], y=[0, top], mode='lines', line=dict(color='black', dash='dash', width=1.5)),
+                      row=1, col=3)
+        fig.add_trace(go.Scatter(x=x, y=y, mode='markers+lines', line=dict(color=_RED, width=2),
+                                 marker=dict(size=7, color=[_RED if not r['alpha_in_ci'] else _GREEN for r in g]),
+                                 error_y=_err(y, [tuple(r['ci']) for r in g])), row=1, col=3)
+        fig.update_xaxes(title_text='nominal level', range=[0, top], row=1, col=3)
+        fig.update_yaxes(title_text='rejection rate', range=[0, top], row=1, col=3)
     fig.update_xaxes(showline=True, linecolor='black', showgrid=False, zeroline=False)
     fig.update_yaxes(showline=True, linecolor='black', showgrid=False, zeroline=False)
-    fig.update_layout(title='Empirical Null Distribution of ' + T_HTML + ' and Distributional Diagnostics',
-                      showlegend=False, width=1000, height=800, paper_bgcolor='white', plot_bgcolor='white')
+    sub = (f"<br><sup>{cal['n']} normal windows; Kolmogorov-Smirnov distance of the p-values from uniform "
+           f"{cal['ks']:.3f}; green: nominal level inside the 95% interval</sup>") if has_cal else ''
+    fig.update_layout(title='Empirical Null Distribution and Calibration of ' + T_HTML + sub,
+                      showlegend=False, width=1300 if has_cal else 700, height=520,
+                      paper_bgcolor='white', plot_bgcolor='white', margin=dict(t=110))
     path = os.path.join(outdir, filename)
     fig.write_image(path)
     print(f"[plot_null_diagnostics] saved {path}")
     return fig
-
-
-# ======================================================================================
-# Synthetic mechanism illustration (NOT part of the validation; not run by default)
-# ======================================================================================
-# Random Dirichlet graphs: a larger concentration parameter gives more uniform outgoing flow and
-# therefore higher entropy. This shows that H responds to diffuseness. It says nothing about
-# the size or power of the PreCrash test on real forecasts: the simulated statistic is the
-# entropy difference between two random graphs, and its null is drawn from the same generator
-# as its test draws, so correct size holds by construction.
-
-def simulate_te_graph(n_nodes: int, alpha: float, seed: Optional[int] = None) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    te = np.zeros((n_nodes, n_nodes))
-    for i in range(n_nodes):
-        targets = [j for j in range(n_nodes) if j != i]
-        weights = rng.dirichlet(alpha * np.ones(len(targets)))
-        te[i, targets] = weights * rng.gamma(2.0, 1.0)
-    return te
-
-
-def simulate_T(n_nodes: int, alpha_reference: float, alpha_candidate: float, seed: Optional[int] = None) -> float:
-    seed_ref, seed_cand = (None, None) if seed is None else (seed, seed + 1_000_000)
-    return graph_entropy(simulate_te_graph(n_nodes, alpha_candidate, seed=seed_cand)) \
-        - graph_entropy(simulate_te_graph(n_nodes, alpha_reference, seed=seed_ref))
-
-
-def synthetic_mechanism_illustration(n_nodes: int, alpha_reference: float = 5.0,
-                                     alpha_candidates: Tuple[float, ...] = (5.0, 7.0, 10.0, 15.0, 20.0, 30.0),
-                                     alpha_level: float = 0.05, n_trials: int = 500, n_bootstrap: int = 1000,
-                                     seed: int = 0) -> Dict[float, float]:
-    """Rejection rate of the simulated entropy difference as the candidate graph becomes more
-    uniform (Dirichlet concentration `alpha_candidates`; the first equals the reference)."""
-    null = np.array([simulate_T(n_nodes, alpha_reference, alpha_reference, seed=seed + k) for k in range(n_bootstrap)])
-    c_crit = float(np.quantile(null, 1 - alpha_level))
-    return {a: float(np.mean([simulate_T(n_nodes, alpha_reference, a, seed=30_000 + seed + trial) > c_crit
-                              for trial in range(n_trials)])) for a in alpha_candidates}

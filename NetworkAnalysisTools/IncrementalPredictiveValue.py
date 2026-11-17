@@ -3,10 +3,8 @@ IncrementalPredictiveValue.py
 
 Analysis 4: Incremental predictive value / forecast encompassing.
 
-Companion to AblationLadder.py's 6-row ladder and StatisticalValidation.py's 7-property
-validation of the PreCrash entropy statistic. Those two answer "is entropy associated with
-crashes at all, and where in the pipeline does that signal live". This module asks the
-sharper, forecast-encompassing question:
+Companion to StatisticalValidation.py (size, power and calibration of the Crash test). This
+module asks the forecast-encompassing question:
 
     Does the PreCrash statistic (H_t := T_t) contain predictive information about an UPCOMING crash that a
     conventional global network statistic -- the correlation spectral radius (rho_t) --
@@ -93,13 +91,9 @@ def compute_spectral_radius_per_window(network_model_obj, loader, network_table:
     rho_t, one value per window in `loader`, in the SAME order compute_precrash_statistic()
     returns labels/T_mc_mean in.
 
-    FIX (alignment): this used to index sorted(_fitted_windows) with dataset indices. Dataset
-    indices refer to the timestamps that survived train()'s skips (no TE / no label / < 2
-    nodes), so any skip shifted every later rho onto the wrong window. It also used the
-    target timestamp (i + L) and a window that INCLUDED that timestamp, i.e. data the TGNN
-    never sees. Now: timestamp = the window's last input (i + L - 1, from
-    network_model_obj.sample_timestamps), and the lookback is strictly before it
-    (closed-left), matching the TE / GLASSO feature convention.
+    Each value is computed at the window's last input (network_model_obj.sample_timestamps), on
+    the `lookback` of data strictly before it (closed-left), the convention of the TE and GLASSO
+    features, so rho uses the same information set as the statistic.
 
     `loader` must have shuffle=False (see module docstring).
     """
@@ -209,11 +203,23 @@ FORECAST_CONTROL = 'tgnn_probability'          # log-odds of the crash probabili
 # {name in Z: (design key, label)}. The TGNN keeps its original design keys ('fc', 'H_plus_fc').
 # The te_* statistics are simple summaries of the same effective transfer-entropy graph as T
 # (NetworkModel.te_network_statistics): they ask whether the ENTROPY of the graph matters, or any summary would do.
+# The lagcorr_* / granger_* statistics are the density and entropy of directed lagged-correlation and pairwise
+# Granger-causality graphs on the same windows (NetworkModel.lagged_network_statistics): they ask whether TRANSFER
+# ENTROPY matters, or any directed lagged graph would do. te_evenness is the entropy normalised by each node's own
+# number of edges, i.e. the statistic without its density part.
 COMPETITORS = {FORECAST_CONTROL: ('fc', 'TGNN'),
                'te_density': ('te_density', 'TE density'),
                'te_total': ('te_total', 'total TE'),
                'te_average': ('te_average', 'average TE'),
-               'te_concentration': ('te_concentration', 'TE concentration')}
+               'te_concentration': ('te_concentration', 'TE concentration'),
+               'te_evenness': ('te_evenness', 'TE evenness'),
+               'lagcorr_density': ('lagcorr_density', 'lagged-correlation density'),
+               'lagcorr_entropy': ('lagcorr_entropy', 'lagged-correlation entropy'),
+               'granger_density': ('granger_density', 'Granger density'),
+               'granger_entropy': ('granger_entropy', 'Granger entropy')}
+TE_SUMMARIES = ('TE density', 'total TE', 'average TE', 'TE concentration')
+OTHER_NETWORKS = ('TE evenness', 'lagged-correlation density', 'lagged-correlation entropy', 'Granger density',
+                  'Granger entropy')
 NETWORK_COMPETITORS = tuple(label for key, (_, label) in COMPETITORS.items() if key != FORECAST_CONTROL)
 # The seven models built from the statistic T, the spectral radius rho and the market's current drawdown
 # (each alone, every pair, all three), and three with the market's realised volatility (alone, with T, with rho).
@@ -237,6 +243,31 @@ INCREMENTS = [('T', 'rho', 'rho', 'combined'), ('T', 'drawdown', 'state', 'H_plu
               ('T', 'TGNN', 'fc', 'H_plus_fc'), ('TGNN', 'T', 'H', 'H_plus_fc')] + \
              [inc for key, (design, label) in COMPETITORS.items() if key != FORECAST_CONTROL
               for inc in (('T', label, design, f'H_plus_{design}'), (label, 'T', 'H', f'H_plus_{design}'))]
+
+
+def adjust_pvalues(p_values: Sequence[Optional[float]], method: str = 'holm') -> list:
+    """
+    Multiplicity-adjusted p-values of a family of tests, in the input order (None / NaN entries are left out of
+    the family and returned as None). 'holm': Holm step-down (family-wise error rate); 'bh': Benjamini-Hochberg
+    (false-discovery rate). Adjusted values are capped at 1.
+    """
+    p = np.array([np.nan if v is None else float(v) for v in p_values], dtype=float)
+    ok = np.flatnonzero(np.isfinite(p))
+    out = [None] * len(p)
+    m = len(ok)
+    if m == 0:
+        return out
+    order = ok[np.argsort(p[ok], kind='stable')]
+    ranked = p[order]
+    if method == 'holm':
+        adj = np.maximum.accumulate((m - np.arange(m)) * ranked)
+    elif method == 'bh':
+        adj = np.minimum.accumulate((m / np.arange(1, m + 1) * ranked)[::-1])[::-1]
+    else:
+        raise ValueError(f"method must be 'holm' or 'bh' (got {method!r})")
+    for idx, value in zip(order, np.minimum(adj, 1.0)):
+        out[int(idx)] = float(value)
+    return out
 
 
 def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n_bootstrap: int = 1000,
