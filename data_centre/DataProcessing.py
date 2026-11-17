@@ -424,8 +424,10 @@ class DataReader:
                                       vol_window=7 * self._n_intraday_periods,
                                       calibration_frac=calibration_frac, hold=hold,
                                       index=crash_index, weights=crash_index_weights)
+        # market_returns at s is the index return over the bar [s, s + freq): an OUTCOME at s, kept for the economic
+        # evaluation only (never a predictor)
         self.drawdown = drawdown.select(['timestamp', 'drawdown', 'drawdown_cutoff', 'scaled_drawdown',
-                                         'realised_volatility', 'drawdown_dummy']).to_pandas()
+                                         'realised_volatility', 'drawdown_dummy', 'market_returns']).to_pandas()
         self.drawdown = self.drawdown.set_index('timestamp')
         # the calibrated threshold: a bar is in the crash state when its scaled drawdown is <= -kappa
         self.kappa = float(drawdown['kappa'][0])
