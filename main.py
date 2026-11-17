@@ -11,13 +11,12 @@ from NetworkAnalysisTools.Models import NetworkModel, evaluate, chronological_sp
 from config import DEVICE, N_EPOCHS
 from NetworkAnalysisTools.StatisticalValidation import run_full_precrash_validation, print_precrash_summary, \
     plot_all as plot_precrash, plot_full_validation_report, plot_null_diagnostics, statistic_for_block, \
-    assess_size, assess_power
+    assess_size, assess_power, calibration_curve, false_alarm_runs, MIN_POOL
 from NetworkAnalysisTools.IncrementalPredictiveValue import compute_spectral_radius_per_window, \
     compute_network_controls_per_window, run_incremental_value_analysis, _bootstrap_auc_brier_diff, \
-    MODEL_LABELS, INCREMENTS, NETWORK_COMPETITORS, \
+    MODEL_LABELS, INCREMENTS, NETWORK_COMPETITORS, TE_SUMMARIES, OTHER_NETWORKS, adjust_pvalues, \
     print_incremental_summary, plot_incremental_value
-from NetworkAnalysisTools.AblationLadder import run_ablation_ladder, print_ablation_summary, plot_ablation_ladder, \
-    ROW_NAMES as ABLATION_ROW_NAMES, ROW_LABELS as ABLATION_ROW_LABELS
+from NetworkAnalysisTools.EconomicValue import run_economic_value
 from data_centre.DataProcessing import DataReader
 from NetworkAnalysisTools.LatexTables import export_latex, sensitivity_to_latex
 from NetworkAnalysisTools.DisplayNames import display, display_increment, T_HTML, RHO_HTML, T_TEXT, RHO_TEXT
@@ -166,7 +165,7 @@ def edge_filter_text(settings: dict) -> str:
 
 def write_precrash_report(results: dict, path: str) -> str:
     """Writes the six validation checks of the Crash test to a Markdown file and returns its path."""
-    rep, inc, abl = results['precrash_report'], results.get('incremental_report'), results.get('ablation_report')
+    rep, inc = results['precrash_report'], results.get('incremental_report')
     st, fc = rep['settings'], rep.get('forecast_content')
     g = fc['graph'] if fc else None
     T, labels = rep['statistic']['T_mc_mean'], rep['statistic']['labels']
@@ -210,6 +209,11 @@ def write_precrash_report(results: dict, path: str) -> str:
         out.append(f"| {a:g} | {r['critical_value']:+.5f} | n/a | n/a | n/a |" if 'warning' in r else
                    f"| {a:g} | {r['critical_value']:+.5f} | {r['size']:.3f} | {ci(r['size_ci'])} | "
                    f"{'yes' if r['alpha_in_ci'] else 'NO'} |")
+    cal = calibration_curve(rep['benchmark']['p_value'], labels, block_len=int(st.get('block_len') or 1), n_boot=200)
+    if cal['grid']:
+        out += ["", f"Calibration on {cal['n']} normal windows: rejection rate (p-value at most the level) against the "
+                "nominal level -- " + ", ".join(f"{r['alpha']:g}: {r['size']:.3f}" for r in cal['grid'])
+                + f"; Kolmogorov-Smirnov distance of the p-values from uniform {cal['ks']:.3f}."]
     out += ["", "## 2. Power by horizon (crash onset k steps ahead, last observed step normal)", "",
             "| alpha | horizon | power | 95% CI | false-positive rate | pre-crash windows | crash episodes | "
             "normal windows |", "|---|---|---|---|---|---|---|---|"]
@@ -259,7 +263,8 @@ def write_precrash_report(results: dict, path: str) -> str:
             out.append(f"| t+{k} | " + " | ".join('n/a' if r['auc'].get(m) is None else f"{r['auc'][m]:.3f}"
                                                    for m in models) + f" | {r['n_test']} ({r['n_pos_test']}) |")
         out += ["", "Gain in AUC from adding one variable to a model that does not contain it (p-value in brackets). "
-                "The main test of the paper is the first column, 𝒯 added to ρ.", "",
+                "The primary tests are 𝒯 added to the current drawdown (the variable the crash state is defined "
+                "from) and 𝒯 added to ρ.", "",
                 "| horizon | " + " | ".join(display_increment(added, given, html=False) for added, given, _, _ in gains) + " |",
                 "|---|" + "---|" * len(gains)]
         for k, r in ok.items():
@@ -290,10 +295,6 @@ def write_precrash_report(results: dict, path: str) -> str:
     out += ["", "MC convergence (sd of the mean of T across 5 repeats): "
             + ", ".join(f"M={M}: {r['T_std_across_repeats']:.6f}" for M, r in rep['mc_convergence'].items()), ""] \
         if 'mc_convergence' in rep else [""]
-    if abl:
-        out += ["## Ablation ladder (AUC against the next-step crash label)", "", "| representation | AUC |", "|---|---|"]
-        out += [f"| {ABLATION_ROW_LABELS[row]} | {abl[row]['auc']:.3f} |" for row in ABLATION_ROW_NAMES]
-        out.append("")
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w') as fh:
         fh.write("\n".join(out))
@@ -307,9 +308,10 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
                  val_frac: float = 0.2, test_frac: float = 0.3, n_epochs: int = N_EPOCHS, lr: float = 1e-4,
                  batch_size: int = 32, top_k_edges_per_node: int = 5, label_horizon_steps: int = 1,
                  horizons_steps=(1, 2, 3), alpha_levels=(0.01, 0.05, 0.1), mc_samples: int = 30, mc_dropout_p=None,
-                 validation_kwargs: dict = None, n_bootstrap: int = 1000, run_ablation: bool = True,
+                 validation_kwargs: dict = None, n_bootstrap: int = 1000,
                  make_plots: bool = True, figures_dir: str = None, network_model_obj: NetworkModel = None,
                  glasso_cache_path: str = 'auto', entropy_top_k: int = 10, benchmark_window: int = None,
+                 benchmark_exclusion: int = 0, onset_calm: pd.Series = None, use_tgnn: bool = True,
                  crash_state: pd.DataFrame = None, split=None, window_bars: int = None, graph_freq: str = None,
                  te_surrogates: int = 0, te_edge_filter: str = 'quantile', te_fdr_q: float = 0.05,
                  te_pvalue_method: str = 'empirical', te_cache_path: str = None,
@@ -349,6 +351,14 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
     reported as the comparison in the forecast-content check).
     split: optional callable (n_samples, embargo) -> (train_idx, val_idx, test_idx) replacing the single
     chronological split (see run_walk_forward).
+    benchmark_exclusion: normal windows within this many windows after a crash window never enter the reference set
+    of the benchmark (see StatisticalValidation.normal_benchmark); 0 = none.
+    onset_calm: optional boolean Series on the label grid; when given, a window counts towards power and the
+    incremental-value test (is "eligible") only if the market was calm at its last input as well as normal -- e.g.
+    the scaled drawdown above -c * kappa (see build_inputs, --onset_max_drawdown). This removes the onsets that the
+    current drawdown predicts mechanically (the market already close to the crash threshold).
+    use_tgnn: False leaves the TGNN's crash probability out of the incremental-value test (the network is still
+    trained, since it defines the samples; pass few epochs to save time).
     Pass `network_model_obj` with `_fitted_windows` already populated to skip the GLASSO step.
     """
     figures_dir = figures_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figures')
@@ -370,6 +380,7 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
                             # with the observed statistic the network's role is its crash probability, so the epoch
                             # kept is the one with the best validation AUC of the classification head
                             selection_metric='auc' if statistic_source == 'observed' else 'graph')
+    network_model_obj.onset_calm = onset_calm
     results['model'] = network_model_obj
     ####################################################################################################################
     ############              DIAGNOSTIC: isolate model-vs-upstream-data failure modes              #####################
@@ -409,10 +420,19 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
                                                    normal_loader=network_model_obj.tgnn_val_loader,
                                                    alpha_levels=alpha_levels, horizons_steps=horizons_steps,
                                                    n_samples=mc_samples, mc_dropout_p=mc_dropout_p,
-                                                   benchmark_window=benchmark_window, verbose=verbose, **vkw)
+                                                   benchmark_window=benchmark_window,
+                                                   benchmark_exclusion=benchmark_exclusion, verbose=verbose, **vkw)
     precrash_report['settings'].update(network_model_obj.graph_settings)
+    precrash_report['settings']['onset_calm'] = onset_calm is not None
     results['precrash_report'] = precrash_report
     results['graph_diagnostics'] = precrash_report.get('forecast_content', {}).get('graph')
+    if results['graph_diagnostics'] is None and use_tgnn:
+        # the statistic uses the observed graph, so the forecast check was not run: still report whether the TGNN's
+        # graph forecast beats repeating the last observed graph (the TGNN's own task)
+        try:
+            results['graph_diagnostics'] = network_model_obj.graph_forecast_diagnostics(test_loader, verbose=False)
+        except Exception as exc:
+            print(f"[graph forecast] WARNING: skill against persistence not computed ({type(exc).__name__}: {exc})")
     results['precrash_out'] = precrash_out = precrash_report['statistic']
     print_precrash_summary(precrash_report)
     if make_plots:
@@ -429,8 +449,10 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
     train_loader, val_loader = network_model_obj.tgnn_train_loader, network_model_obj.tgnn_val_loader
     def controls_for(loader):
         Z = compute_network_controls_per_window(loader)
-        # competitors: simple statistics of the same transfer-entropy graph (density, total, average, concentration)
+        # competitors: simple statistics of the same transfer-entropy graph (density, total, average, concentration,
+        # evenness), and the density / entropy of directed lagged-correlation and Granger graphs on the same windows
         Z.update(network_model_obj.te_network_statistics(loader))
+        Z.update(network_model_obj.lagged_network_statistics(loader, network_table))
         if crash_state is not None:
             stamps = pd.DatetimeIndex(network_model_obj.sample_timestamps(loader, which='last_input'))
             state = crash_state.copy()
@@ -449,14 +471,16 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
     H_train, labels_train = train_out['H_candidate_mc_mean'], train_out['labels']
     H_val, labels_val = precrash_report['reference']['H'], precrash_report['reference']['labels']
     fixed_centre = precrash_report['H_normal']
-    T_train = statistic_for_block(H_train, labels_train, np.array([]), np.array([]), benchmark_window, fixed_centre)
-    T_val = statistic_for_block(H_val, labels_val, H_train, labels_train, benchmark_window, fixed_centre)
+    T_train = statistic_for_block(H_train, labels_train, np.array([]), np.array([]), benchmark_window, fixed_centre,
+                                  exclusion=benchmark_exclusion)
+    T_val = statistic_for_block(H_val, labels_val, H_train, labels_train, benchmark_window, fixed_centre,
+                                exclusion=benchmark_exclusion)
     fit_targets = [network_model_obj.horizon_targets(loader, horizons_steps) for loader in (train_loader, val_loader)]
     fit_controls = [controls_for(loader) for loader in (train_loader, val_loader)]
     # competitor: the crash probability predicted by the TGNN's classification head (as log-odds). The network was
     # trained on the training block, so its probabilities there are in-sample; the test block is out-of-sample.
     logit = lambda p_: np.log(np.clip(p_, 1e-6, 1 - 1e-6) / (1 - np.clip(p_, 1e-6, 1 - 1e-6)))
-    for controls, loader in zip(fit_controls, (train_loader, val_loader)):
+    for controls, loader in zip(fit_controls, (train_loader, val_loader) if use_tgnn else ()):
         controls['tgnn_probability'] = logit(np.asarray(evaluate(
             model=network_model_obj.tgnn_model, loader=loader, device=DEVICE,
             threshold=network_model_obj.tgnn_threshold)[1], dtype=float))
@@ -469,7 +493,8 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
                             for k in fit_targets[0]}}
     rho_t = compute_spectral_radius_per_window(network_model_obj, test_loader, network_table)
     score_controls = controls_for(test_loader)
-    score_controls['tgnn_probability'] = logit(np.asarray(y_prob_test, dtype=float))
+    if use_tgnn:
+        score_controls['tgnn_probability'] = logit(np.asarray(y_prob_test, dtype=float))
     score_block = {'T': precrash_out['T_mc_mean'], 'rho': rho_t, 'Z': score_controls,
                    'horizon_targets': precrash_report['horizon_targets']}
     incremental_report = run_incremental_value_analysis(
@@ -480,22 +505,11 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
     print_incremental_summary(incremental_report)
     if make_plots:
         plot_incremental_value(incremental_report, outdir=figures_dir)
-    ####################################################################################################################
-    ############                                   ABLATION LADDER                                  #####################
-    ####################################################################################################################
-    if run_ablation:
-        ablation_report = run_ablation_ladder(network_model_obj, test_loader, horizons_steps=horizons_steps,
-                                              n_samples=mc_samples, mc_dropout_p=mc_dropout_p,
-                                              alpha_level=alpha_levels, verbose=verbose)
-        results['ablation_report'] = ablation_report
-        print_ablation_summary(ablation_report)
-        if make_plots:
-            plot_ablation_ladder(ablation_report, outdir=figures_dir)
     results['report_path'] = write_precrash_report(results, os.path.join(figures_dir, 'precrash_report.md'))
     return results
 
 
-def pool_walk_forward(folds: list, n_bootstrap: int = 1000, seed: int = 0) -> dict:
+def pool_walk_forward(folds: list, n_bootstrap: int = 1000, seed: int = 0, steps_per_day: float = 24.0) -> dict:
     """
     Pools the out-of-sample (test) windows of the walk-forward folds, in time order, and recomputes
     size, power and the incremental-value test on the pooled sample. Every window was scored by a
@@ -507,6 +521,9 @@ def pool_walk_forward(folds: list, n_bootstrap: int = 1000, seed: int = 0) -> di
     bench = {'T': cat(lambda r: r['benchmark']['T']), 'centre': cat(lambda r: r['benchmark']['centre']),
              'p_value': cat(lambda r: r['benchmark']['p_value']), 'pool_size': cat(lambda r: r['benchmark']['pool_size']),
              'crit': {a: cat(lambda r: r['benchmark']['crit'][a]) for a in alphas}}
+    for key in ('pool_span', 'pool_post_crash'):
+        if all(key in r['benchmark'] for r in reports):
+            bench[key] = cat(lambda r: r['benchmark'][key])
     labels = cat(lambda r: r['statistic']['labels'])
     targets = {k: {key: cat(lambda r: r['horizon_targets'][k][key]) for key in ('y', 'eligible')}
                for k in reports[0]['horizon_targets']}
@@ -539,14 +556,57 @@ def pool_walk_forward(folds: list, n_bootstrap: int = 1000, seed: int = 0) -> di
             'incremental_rho_given_state': paired('state', 'rho_plus_state'),
             'incremental_H_given_rho_and_controls': paired('rho_plus_controls', 'combined_plus_controls'),
             'increments': {f'{added} | {given}': paired(base, chal) for added, given, base, chal in INCREMENTS}}
+    # calibration of the test on the pooled normal windows, and how its false alarms arrive (runs never cross a fold)
+    pooled['calibration'] = calibration_curve(bench['p_value'], labels, block_len=block_len,
+                                              n_boot=reports[0]['settings']['n_block_boot'], seed=seed)
+    blocks = np.concatenate([np.full(len(r['benchmark']['T']), i) for i, r in enumerate(reports)])
+    tested = np.isfinite(bench['T'])
+    pooled['false_alarms'] = {a: false_alarm_runs(tested & np.isfinite(bench['crit'][a]) & (bench['T'] > bench['crit'][a]),
+                                                  np.where(tested, labels, np.nan), steps_per_day=steps_per_day,
+                                                  blocks=blocks)
+                              for a in alphas}
+    pooled['size_by_fold'] = [r['size'] for r in reports]
+    # multiplicity: the PRIMARY family (T added to the drawdown and to rho, every horizon) is Holm-adjusted
+    # (family-wise error rate); every gain reported is also Benjamini-Hochberg-adjusted (false-discovery rate)
+    keys = [(k, name) for k, r in pooled['incremental'].items() if 'warning' not in r
+            for name, d in r['increments'].items() if d]
+    raw = lambda k, name: pooled['incremental'][k]['increments'][name]['p_value_auc']
+    for (k, name), p_adj in zip(keys, adjust_pvalues([raw(k, n) for k, n in keys], 'bh')):
+        pooled['incremental'][k]['increments'][name]['p_bh'] = p_adj
+    primary = [(k, name) for k, name in keys if name in PRIMARY_GAINS]
+    for (k, name), p_adj in zip(primary, adjust_pvalues([raw(k, n) for k, n in primary], 'holm')):
+        pooled['incremental'][k]['increments'][name]['p_holm'] = p_adj
     return pooled
 
 
-def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: str, episodes: list = None) -> str:
-    """Writes the pooled walk-forward results and the per-fold table to a Markdown file."""
+# The primary tests of the chapter: what T adds to the variable the crash state is defined from, and to the
+# conventional network statistic. Their p-values are Holm-adjusted together across horizons.
+PRIMARY_GAINS = ('T | drawdown', 'T | rho')
+
+
+def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: str, episodes: list = None,
+                              windows: pd.DataFrame = None, provenance: dict = None) -> str:
+    """
+    Writes the pooled walk-forward results and the per-fold table to a Markdown file. `windows` (one row per
+    out-of-sample window, fold_windows_frame) adds the size by quarter and the reference-set diagnostics;
+    `provenance` (code_provenance) is written at the end.
+    """
     ci = lambda c: f"[{c[0]:.3f}, {c[1]:.3f}]"
     num = lambda x, fmt='.3f': 'n/a' if x is None or not np.isfinite(x) else format(x, fmt)
     labels = pooled['labels']
+    steps_per_day = float(settings.get('steps_per_day') or 24)
+    onset_text = ("- Power and the incremental-value test use crash ONSETS: windows whose last observed step was "
+                  "normal" + (f" and calm (scaled drawdown above -{settings['onset_max_drawdown']:g} kappa, i.e. the "
+                              "market not already close to the crash threshold)" if settings.get('onset_max_drawdown')
+                              else "") + ".")
+    bw = settings.get('benchmark_window')
+    reference_text = ("- Reference set of the test: " + (
+        "the normal windows of the validation block (fixed)." if not bw else
+        f"the normal windows among the {int(bw)} windows before t ({bw / steps_per_day:.0f} days). A window enters "
+        "once its label (the crash state one step after its last input) is observed, and leaves when it is older "
+        f"than {int(bw)} windows; at least {MIN_POOL} normal windows are always used.")
+        + (f" Normal windows within {int(settings['benchmark_exclusion'])} windows after a crash window are left out."
+           if settings.get('benchmark_exclusion') else ""))
     out = ["# Crash test -- walk-forward (expanding-window) report", "",
            "## Design", "",
            f"- {settings['n_folds']} folds. The last {settings['oos_frac']:.0%} of the samples is cut into "
@@ -560,20 +620,26 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
            "- Pooled results concatenate the test blocks of all folds in time order; no window is used twice.",
            (f"- Graphs: effective transfer entropy above a noise floor of {settings['te_surrogates']} shuffles"
             + edge_filter_text(settings) + "." if settings.get('te_surrogates') else
-            "- Graphs: raw transfer entropy (no noise floor)."), "",
+            "- Graphs: raw transfer entropy (no noise floor)."), onset_text, reference_text, "",
            "## Folds", "",
-           "| fold | train | val | test | test period | pre-crash windows | onsets t+1 | AUC of 𝒯 t+1 | "
-           "AUC of ρ t+1 | AUC of the TGNN t+1 | baseline AUC |",
-           "|---|---|---|---|---|---|---|---|---|---|---|"]
+           "| fold | train | val | test | test period | pre-crash windows | onsets t+1 | 𝒯 undefined | AUC of 𝒯 t+1 | "
+           "AUC of ρ t+1 | AUC of the TGNN t+1 | TGNN graph skill vs persistence | baseline AUC |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for f in folds:
         k1 = next(iter(f['precrash_report']['horizon_targets']))
         tg = f['precrash_report']['horizon_targets'][k1]
         inc = f.get('incremental_report', {}).get(k1, {})
+        H_fold = np.asarray(f['precrash_report']['statistic'].get('H_candidate_mc_mean', []), dtype=float)
+        skill = (f.get('graph_diagnostics') or {}).get('skill_vs_persistence')
         out.append(f"| {f['fold'] + 1} | {f['n_train']} | {f['n_val']} | {f['n_test']} | {f['test_start']} to "
                    f"{f['test_end']} | {int(np.sum(f['precrash_report']['statistic']['labels'] == 1))} | "
                    f"{int(np.sum(tg['eligible'] & (tg['y'] == 1)))} | "
+                   f"{(f'{np.mean(~np.isfinite(H_fold)):.1%}' if len(H_fold) else 'n/a')} | "
                    f"{num(f['precrash_report']['power']['auc'][k1])} | {num(inc.get('auc', {}).get('rho'))} | "
-                   f"{num(f['test_metrics']['auc'])} | {num(f['baseline'].get('test'))} |")
+                   f"{num(f['test_metrics']['auc'])} | {num(skill, '+.3f')} | {num(f['baseline'].get('test'))} |")
+    out += ["", "𝒯 undefined: share of test windows whose graph has no edge left after the edge test (the entropy is "
+            "then undefined and the window is not tested). TGNN graph skill: 1 - TV(model) / TV(persistence) of the "
+            "TGNN's one-step graph forecast; negative = worse than repeating the last observed graph."]
     if episodes:
         first_h = next(k for k in episodes[0] if k.startswith('onset_windows_t'))
         dur = lambda x: 'n/a' if x is None else f'{x:.1f}'
@@ -593,6 +659,67 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
     for a, r in pooled['size'].items():
         out.append(f"| {a:g} | n/a | n/a | n/a |" if 'warning' in r else
                    f"| {a:g} | {r['size']:.3f} | {ci(r['size_ci'])} | {'yes' if r['alpha_in_ci'] else 'NO'} |")
+    cal = pooled.get('calibration') or {}
+    if cal.get('grid'):
+        out += ["", "### 1b. Calibration of the test", "",
+                "The critical values are empirical quantiles of a reference set of earlier normal windows, so no "
+                "distributional result guarantees the level; validity is checked here on the held-out normal windows. "
+                "A valid test rejects at rate alpha at every level (its p-values are uniform); normality of 𝒯 is not "
+                "required. Rejection here means p-value at most the level.", "",
+                "| level | rejection rate | 95% CI | level inside CI |", "|---|---|---|---|"]
+        out += [f"| {r['alpha']:g} | {r['size']:.3f} | {ci(r['ci'])} | {'yes' if r['alpha_in_ci'] else 'NO'} |"
+                for r in cal['grid']]
+        out += ["", f"Kolmogorov-Smirnov distance between the {cal['n']} p-values and the uniform distribution: "
+                f"{cal['ks']:.3f} (no p-value is given: the windows overlap, so the usual one would assume too much). "
+                f"Histogram of the p-values in {cal['n_bins']} equal bins (each should hold about "
+                f"{cal['n'] / cal['n_bins']:.0f}): " + ", ".join(str(c) for c in cal['hist']) + "."]
+        pools = np.asarray(pooled['benchmark'].get('pool_size', []), dtype=float)
+        pools = pools[pools > 0]
+        if len(pools) and 1 / (pools.min() + 1) > min(r['alpha'] for r in cal['grid']):
+            out += ["", f"A reference set of n windows cannot give a p-value below 1 / (n + 1); the smallest set here has "
+                    f"{int(pools.min())} windows, so levels below {1 / (pools.min() + 1):.3f} cannot be reached by every "
+                    "window and their rejection rate is conservative."]
+    if pooled.get('size_by_fold'):
+        levels = list(pooled['size'])
+        out += ["", "Empirical size by test block (95% block-bootstrap interval):", "",
+                "| test block | " + " | ".join(f"level {a:g}" for a in levels) + " |", "|---|" + "---|" * len(levels)]
+        for i, sz in enumerate(pooled['size_by_fold'], start=1):
+            out.append(f"| {i} | " + " | ".join('n/a' if 'size' not in sz.get(a, {}) else
+                                                 f"{sz[a]['size']:.3f} {ci(sz[a]['size_ci'])}" for a in levels) + " |")
+    if windows is not None and len(windows):
+        a_mid = sorted(pooled['size'])[len(pooled['size']) // 2]
+        crit_col = f'crit_{a_mid:g}'
+        if crit_col in windows:
+            w = windows[(windows['label'] == 0) & np.isfinite(windows['T']) & np.isfinite(windows[crit_col])]
+            if len(w):
+                stamps = pd.DatetimeIndex(w['timestamp'])
+                quarter = (stamps.tz_convert(None) if stamps.tz is not None else stamps).to_period('Q').astype(str)
+                rate = (w['T'] > w[crit_col]).groupby(np.asarray(quarter)).agg(['mean', 'size'])
+                out += ["", f"Empirical size at level {a_mid:g} by calendar quarter (normal windows):", "",
+                        "| quarter | size | normal windows |", "|---|---|---|"]
+                out += [f"| {q} | {r['mean']:.3f} | {int(r['size'])} |" for q, r in rate.iterrows()]
+    if pooled.get('false_alarms'):
+        out += ["", "How false alarms arrive on normal windows (consecutive windows overlap, so rejections come in "
+                "runs; a run is a stretch of consecutive rejected normal windows):", "",
+                "| level | false-alarm rate | alarms per day | alarm runs | runs per week | mean run (windows) | "
+                "longest run |", "|---|---|---|---|---|---|---|"]
+        for a, r in pooled['false_alarms'].items():
+            out.append(f"| {a:g} | {num(r['rate'])} | {num(r['alarms_per_day'], '.2f')} | {r['runs']} | "
+                       f"{num(r['runs_per_week'], '.2f')} | {num(r['mean_run'], '.1f')} | {r['max_run']} |")
+    if windows is not None and 'pool_size' in windows:
+        out += ["", "### 1c. Reference set of the test", "",
+                "Each tested window has its own reference set of earlier normal windows (see Design). Its size, the "
+                "age of its oldest member and the share of its members that come within one day after a crash:", "",
+                "| test block | mean size | smallest | mean age of oldest member (days) | mean share after a crash |",
+                "|---|---|---|---|---|"]
+        for fold_id, w in list(windows.groupby('fold')) + [('all', windows)]:
+            w = w[np.isfinite(w['pool_size']) & (w['pool_size'] > 0)]
+            if not len(w):
+                continue
+            span = w['pool_span'].mean() / steps_per_day if 'pool_span' in w else None
+            post = w['pool_post_crash'].mean() if 'pool_post_crash' in w else None
+            out.append(f"| {fold_id} | {w['pool_size'].mean():.0f} | {int(w['pool_size'].min())} | "
+                       f"{num(span, '.1f')} | {num(post, '.1%')} |")
     out += ["", "### 2. Power by horizon (crash onsets only)", "",
             "| alpha | horizon | power | 95% CI | false-positive rate | pre-crash windows | crash episodes |",
             "|---|---|---|---|---|---|---|"]
@@ -615,23 +742,40 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
                 "Each value is centred on its own rolling benchmark. The 90%, 95% and 99% quantiles are the pooled "
                 "counterparts of the critical values; the test itself uses the quantile of each date's own reference "
                 "set. See walk_forward_null_diagnostics.pdf."]
-    rivals = [(m, display(MODEL_LABELS[m], html=False)) for m in ('rho', 'fc', 'vol', 'te_density', 'te_total',
-                                                                  'te_average', 'te_concentration')
-              if any(r['auc'].get(m) is not None for r in pooled['incremental'].values() if 'warning' not in r)]
-    if rivals:
-        gain = lambda r, m: (lambda d: 'n/a' if not d else f"{d['mean_delta_auc']:+.3f} ({d['p_value_auc']:.3f})")(
-            r['increments'].get(f'T | {MODEL_LABELS[m]}'))
-        out += ["", "### Headline: 𝒯 against its competitors", "",
-                "Out-of-sample AUC of each variable alone, and the gain in AUC from adding 𝒯 to it (p-value in "
-                "brackets). \"TGNN\" is the crash probability at t+1 predicted by the neural network; \"TE density\", "
-                "\"total TE\", \"average TE\" and \"TE concentration\" (Herfindahl index of the out-strengths) are "
-                "simple summaries of the same transfer-entropy graph as 𝒯.", "",
-                "| horizon | 𝒯 | " + " | ".join(label for _, label in rivals) + " | "
+    ok_inc = [r for r in pooled['incremental'].values() if 'warning' not in r]
+    present = lambda ms: [(m, display(MODEL_LABELS[m], html=False)) for m in ms
+                          if m in MODEL_LABELS and any(r['auc'].get(m) is not None for r in ok_inc)]
+    gain = lambda r, m: (lambda d: 'n/a' if not d else f"{d['mean_delta_auc']:+.3f} ({d['p_value_auc']:.3f})")(
+        r['increments'].get(f'T | {MODEL_LABELS[m]}'))
+
+    def rival_table(rivals):
+        rows = ["| horizon | 𝒯 | " + " | ".join(label for _, label in rivals) + " | "
                 + " | ".join(f"𝒯 added to {label}" for _, label in rivals) + " |", "|---|---|" + "---|" * (2 * len(rivals))]
         for k, r in pooled['incremental'].items():
             if 'warning' not in r:
-                out.append(f"| t+{k} | {num(r['auc'].get('H'))} | " + " | ".join(num(r['auc'].get(m)) for m, _ in rivals)
-                           + " | " + " | ".join(gain(r, m) for m, _ in rivals) + " |")
+                rows.append(f"| t+{k} | {num(r['auc'].get('H'))} | " + " | ".join(num(r['auc'].get(m)) for m, _ in rivals)
+                            + " | " + " | ".join(gain(r, m) for m, _ in rivals) + " |")
+        return rows
+
+    primary = present(('state', 'rho', 'vol', 'fc'))
+    if primary:
+        out += ["", "### Headline: does 𝒯 add to what is already known?", "",
+                "Out-of-sample AUC of each variable alone, and the gain in AUC from adding 𝒯 to it (one-sided paired "
+                "block-bootstrap p-value in brackets). The PRIMARY test is 𝒯 added to the current drawdown: the crash "
+                "state is a threshold crossing of the scaled drawdown, so the drawdown itself is the natural predictor, "
+                "and 𝒯 is only useful if it adds to it. 𝒯 added to ρ (the correlation spectral radius) is the "
+                "network comparison. \"Volatility\" is the standard deviation of the index returns over the previous "
+                "day; \"TGNN\" is the crash probability at t+1 predicted by the neural network.", ""] + rival_table(primary)
+    networks = present(tuple(design for design, label in MODEL_LABELS.items()
+                             if label in TE_SUMMARIES + OTHER_NETWORKS))
+    if networks:
+        out += ["", "### Network competitors of 𝒯", "",
+                "The same comparison against simpler statistics of the same transfer-entropy graph (\"TE density\", "
+                "\"total TE\", \"average TE\", \"TE concentration\" = Herfindahl index of the out-strengths), against "
+                "\"TE evenness\" (the entropy normalised by each node's own number of edges: 𝒯 without its density "
+                "part), and against the density and entropy of directed lagged-correlation and pairwise Granger graphs "
+                "estimated on the same windows with the same multiple-testing control. If 𝒯 adds nothing to one of "
+                "them, that simpler statistic carries its information.", ""] + rival_table(networks)
     out += ["", "### 3. Incremental value over the correlation spectral radius", "",
             "Out-of-sample AUC of the seven models built from the statistic 𝒯, the spectral radius ρ and the "
             "market's current drawdown (each alone, every pair, all three):", "",
@@ -648,7 +792,8 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
         out.append(f"| t+{k} | " + " | ".join(num(r['auc'].get(m)) for m in models)
                    + f" | {r['n_test']} ({r['n_pos_test']}) | {r['n_folds_used']} |")
     out += ["", "### 4. Gain in AUC from adding one variable to a model that does not contain it", "",
-            "p-value in brackets. The main test of the paper is the first column, 𝒯 added to ρ.", "",
+            "p-value in brackets (unadjusted; see 4b for the adjusted ones). The primary tests are 𝒯 added to the "
+            "drawdown and 𝒯 added to ρ.", "",
             "| horizon | " + " | ".join(display_increment(added, given, html=False) for added, given, _, _ in gains)
             + " | 𝒯 added to ρ + all controls |", "|---|" + "---|" * (len(gains) + 1)]
     cell = lambda d: f"{num(d['mean_delta_auc'], '+.3f')} ({num(d['p_value_auc'])})" if d else 'n/a'
@@ -658,6 +803,42 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
         out.append(f"| t+{k} | " + " | ".join(cell(r['increments'].get(f'{added} | {given}'))
                                                for added, given, _, _ in gains)
                    + f" | {cell(r['incremental_H_given_rho_and_controls'])} |")
+    ok_items = [(k, r) for k, r in pooled['incremental'].items() if 'warning' not in r]
+    prim = [g for g in PRIMARY_GAINS if any(r['increments'].get(g) for _, r in ok_items)]
+    if prim:
+        adj_cell = lambda d, key: 'n/a' if not d or d.get(key) is None else \
+            f"{num(d['mean_delta_auc'], '+.3f')} ({num(d[key])})"
+        out += ["", "### 4b. Multiple testing", "",
+                f"Primary tests, Holm-adjusted together across the {len(prim)} comparisons and every horizon (family-wise "
+                "error rate); adjusted p-value in brackets:", "",
+                "| horizon | " + " | ".join(display_increment(*g.split(' | '), html=False) for g in prim) + " |",
+                "|---|" + "---|" * len(prim)]
+        out += [f"| t+{k} | " + " | ".join(adj_cell(r['increments'].get(g), 'p_holm') for g in prim) + " |"
+                for k, r in ok_items]
+        out += ["", "Every gain of section 4, Benjamini-Hochberg-adjusted over all of them (false-discovery rate):", "",
+                "| horizon | " + " | ".join(display_increment(added, given, html=False) for added, given, _, _ in gains)
+                + " |", "|---|" + "---|" * len(gains)]
+        out += [f"| t+{k} | " + " | ".join(adj_cell(r['increments'].get(f'{added} | {given}'), 'p_bh')
+                                           for added, given, _, _ in gains) + " |" for k, r in ok_items]
+    tg_lines = []
+    skills = [(f.get('graph_diagnostics') or {}).get('skill_vs_persistence') for f in folds]
+    skills = [x for x in skills if x is not None and np.isfinite(x)]
+    if skills:
+        tg_lines.append(f"its one-step graph forecast has a skill against persistence between {min(skills):+.3f} and "
+                        f"{max(skills):+.3f} across the test blocks (negative = worse than repeating the last graph)")
+    if np.isfinite(pooled.get('classifier_auc', np.nan)):
+        tg_lines.append(f"its crash probability has a pooled out-of-sample AUC of {pooled['classifier_auc']:.3f}")
+    k_first = ok_items[0][0] if ok_items else None
+    if k_first is not None:
+        r0 = pooled['incremental'][k_first]['increments']
+        for g in ('T | TGNN', 'TGNN | T'):
+            if r0.get(g):
+                tg_lines.append(f"{display_increment(*g.split(' | '), html=False)} at t+{k_first}: "
+                                f"{r0[g]['mean_delta_auc']:+.3f} (p = {r0[g]['p_value_auc']:.3f})")
+    if tg_lines:
+        out += ["", "### 5. Role of the TGNN", "",
+                "The TGNN asks whether a flexible nonlinear temporal graph model that forecasts the next graph and the "
+                "crash state can subsume the information in 𝒯. Here " + "; ".join(tg_lines) + "."]
     out += ["", "Pooled AUCs rank the out-of-sample probabilities of all folds together; each fold's probabilities "
             "come from logistic models fitted on that fold's training and validation blocks. p-values are one-sided "
             "paired block-bootstrap p-values for H0: the added variable brings no out-of-sample AUC. \"Drawdown\" is "
@@ -668,6 +849,11 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
                              if settings.get('statistic_source') == 'observed' else
                              "entropy of the model's one-step-ahead forecast graph."), "",
             "The full report of each fold is in `fold_<k>/precrash_report.md`.", ""]
+    if provenance:
+        out += ["## Provenance", "",
+                f"Written {provenance.get('written')} by `{provenance.get('command')}` (Python {provenance.get('python')}).",
+                "Code (md5 of each source file): " + ", ".join(f"`{name}` {digest[:8]}" for name, digest in
+                                                              sorted(provenance.get('code', {}).items())) + ".", ""]
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w') as fh:
         fh.write("\n".join(out))
@@ -682,9 +868,12 @@ def write_walk_forward_report(folds: list, pooled: dict, settings: dict, path: s
 # One colour per variable, the same in every figure (validated for colour-blind separation); text stays in ink.
 # WF_COLOURS = {'T': '#2a78d6', 'rho': '#eb6834', 'drawdown': '#1baf7a', 'volatility': '#4a3aa7', 'TGNN': '#c2388b'}
 WF_COLOURS = {'T': '#2a78d6', 'rho': '#eb6834', 'TGNN': '#c2388b', 'T + rho': '#1baf7a',
-              'T + TGNN': '#4a3aa7',
+              'T + TGNN': '#4a3aa7', 'drawdown': '#0b0b0b', 'T + drawdown': '#6b6b6b', 'volatility': '#9467bd',
               # simple statistics of the transfer-entropy graph (closer network competitors of T)
-              'TE density': '#b8860b', 'total TE': '#5f8f2e', 'average TE': '#8c564b', 'TE concentration': '#17a2b8'}
+              'TE density': '#b8860b', 'total TE': '#5f8f2e', 'average TE': '#8c564b', 'TE concentration': '#17a2b8',
+              # T without its density part, and directed lagged-dependence graphs on the same windows
+              'TE evenness': '#d62728', 'lagged-correlation density': '#e377c2', 'lagged-correlation entropy': '#7f7f7f',
+              'Granger density': '#bcbd22', 'Granger entropy': '#1f77b4'}
 WF_INK, WF_MUTED, WF_GRID = '#0b0b0b', '#52514e', '#e6e5e0'
 
 
@@ -707,6 +896,7 @@ def walk_forward_summary(folds: list, pooled: dict, settings: dict) -> dict:
             'auc_T': {str(k): num(v) for k, v in f['precrash_report']['power']['auc'].items()},
             'auc_rho': {str(k): num(inc.get(k, {}).get('auc', {}).get('rho')) for k in horizons},
             'auc_TGNN': {str(k): num(inc.get(k, {}).get('auc', {}).get('fc')) for k in horizons},
+            'tgnn_skill': num((f.get('graph_diagnostics') or {}).get('skill_vs_persistence')),
             #'auc_volatility': {str(k): num(inc.get(k, {}).get('auc', {}).get('vol')) for k in horizons},
             'onsets': {str(k): int(np.sum(t['eligible'] & (t['y'] == 1)))
                        for k, t in f['precrash_report']['horizon_targets'].items()}})
@@ -722,8 +912,11 @@ def walk_forward_summary(folds: list, pooled: dict, settings: dict) -> dict:
         out['incremental'][str(k)] = None if 'warning' in r else {
             'n_test': r['n_test'], 'n_pos_test': r['n_pos_test'],
             'auc': {MODEL_LABELS[m]: num(r['auc'].get(m)) for m in MODEL_LABELS},
-            'increments': {name: None if d is None else {'delta_auc': num(d['mean_delta_auc']), 'p': num(d['p_value_auc'])}
+            'increments': {name: None if d is None else {'delta_auc': num(d['mean_delta_auc']), 'p': num(d['p_value_auc']),
+                                                         'p_bh': d.get('p_bh'), 'p_holm': d.get('p_holm')}
                            for name, d in r['increments'].items()}}
+    out['calibration'] = pooled.get('calibration')
+    out['false_alarms'] = {f'{a:g}': r for a, r in (pooled.get('false_alarms') or {}).items()}
     return out
 
 
@@ -735,8 +928,9 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
       walk_forward_models.pdf      out-of-sample AUC of the seven models (T, rho, drawdown, pairs, all), by horizon
       walk_forward_gains.pdf       gain in AUC from adding each variable to the models that lack it
       walk_forward_by_fold.pdf     AUC of T and of rho in each test block
-      walk_forward_null_diagnostics.pdf   empirical CDF of T on the normal out-of-sample windows of all folds, and
-                                   QQ plots against Normal and Student-t (plot_null_diagnostics)
+      walk_forward_null_diagnostics.pdf   empirical CDF of T on the normal out-of-sample windows of all folds, the
+                                   histogram of their p-values and the calibration curve (plot_null_diagnostics)
+      walk_forward_reference_set.pdf      size and mean entropy of the reference set of the test over time
     `summary` is the dictionary of walk_forward_summary (also saved as walk_forward_results.json, so the
     figures can be redrawn with `python main.py --replot <that file>` without rerunning anything).
     """
@@ -811,8 +1005,11 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
         colour = lambda m: WF_COLOURS.get(m, WF_INK)
         fig = make_subplots(rows=1, cols=len(inc), shared_yaxes=True, horizontal_spacing=0.03,
                             subplot_titles=[f't+{k}' for k in inc])
-        # the figures show the competitors of the statistic: volatility and the drawdown stay in the tables only
-        shown_models = [m for m in models if 'volatility' not in m and 'drawdown' not in m]
+        # the figure shows each predictor alone, and T with the drawdown, rho and the TGNN; the other combinations
+        # (with the volatility, the drawdown and the network competitors) are in the tables and the gains figure
+        shown_models = [m for m in models if 'volatility' not in m and ('drawdown' not in m or
+                                                                         m in ('drawdown', 'T + drawdown'))
+                        and (not m.startswith('T + ') or m in ('T + drawdown', 'T + rho', 'T + TGNN'))]
         for c, (k, r) in enumerate(inc.items(), start=1):
             vals = [r['auc'][m] for m in shown_models]
             fig.add_trace(go.Scatter(x=vals, y=[display(m) for m in shown_models], mode='markers+text',
@@ -831,15 +1028,20 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
         # ---- 4. gains: one panel per variable added ------------------------------------------------------------
         have = lambda added, given: any((r['increments'].get(f'{added} | {given}') or {}).get('delta_auc') is not None
                                         for r in inc.values())
-        shown = [i for i in INCREMENTS if have(i[0], i[1]) and not any(
-            word in i[0] or word in i[1] for word in ('volatility', 'drawdown'))]
+        shown = [i for i in INCREMENTS if have(i[0], i[1]) and (i[:2] == ('T', 'drawdown') or not any(
+            word in i[0] or word in i[1] for word in ('volatility', 'drawdown')))]
         # panels: what 𝒯 adds to each competitor (coloured by the competitor), what rho and the TGNN add to 𝒯, and
         # what each simple statistic of the transfer-entropy graph adds to 𝒯
-        panels = [(f'Contribution of {display("T")}', [i for i in shown if i[0] == 'T'], lambda i: i[1]),
+        # panels: what T adds to the drawdown, rho and the TGNN; what rho and the TGNN add to T; and what T adds to
+        # each simple statistic of the transfer-entropy graph and to the other directed networks (coloured by it)
+        panels = [(f'Contribution of {display("T")}', [i for i in shown if i[0] == 'T' and
+                                                       i[1] in ('drawdown', 'rho', 'TGNN')], lambda i: i[1]),
                   (f'Contribution of {display("rho")}', [i for i in shown if i[0] == 'rho'], lambda i: i[0]),
                   ('Contribution of TGNN', [i for i in shown if i[0] == 'TGNN'], lambda i: i[0]),
-                  ('Contribution of Simple TE Statistics', [i for i in shown if i[0] in NETWORK_COMPETITORS],
-                   lambda i: i[0])]
+                  (f'{display("T")} Added to Simple TE Statistics',
+                   [i for i in shown if i[0] == 'T' and i[1] in TE_SUMMARIES], lambda i: i[1]),
+                  (f'{display("T")} Added to Other Directed Networks',
+                   [i for i in shown if i[0] == 'T' and i[1] in OTHER_NETWORKS], lambda i: i[1])]
         panels = [p_ for p_ in panels if p_[1]]
         dashes = ['solid', 'dash', 'dot', 'dashdot', 'longdash', 'longdashdot', '6px,2px,1px,2px']
         fig = make_subplots(rows=1, cols=max(len(panels), 1), shared_yaxes=False, horizontal_spacing=0.06,
@@ -870,7 +1072,7 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
                           width=370 * max(len(panels), 1) + 10, height=560 + 22 * max(0, n_lines - 6))
         finish(fig, 'walk_forward_gains.pdf')
         fig.update_layout(legend=dict(orientation='h', yanchor='top', y=-0.2, x=0, entrywidthmode='fraction',
-                                      entrywidth=0.245 if len(panels) > 3 else 0.33))
+                                      entrywidth=0.195 if len(panels) > 4 else 0.245 if len(panels) > 3 else 0.33))
         fig.write_image(os.path.join(outdir, 'walk_forward_gains.pdf'))
     # ---- 5. by fold ----------------------------------------------------------------------------------------------
     k1 = horizons[0]
@@ -897,9 +1099,27 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
     # ---- 6. the statistic under the null -----------------------------------------------------------------------
     if len(summary.get('null_T') or []) >= 3:
         plot_null_diagnostics({'empirical_null': np.asarray(summary['null_T'], dtype=float),
+                               'calibration': summary.get('calibration'),
                                'settings': {'alpha_levels': [float(a) for a in summary['size']]}},
                               outdir=outdir, filename='walk_forward_null_diagnostics.pdf')
         written.append(os.path.join(outdir, 'walk_forward_null_diagnostics.pdf'))
+    # ---- 7. the reference set of the test over time -----------------------------------------------------------
+    ref = summary.get('reference_set')
+    if ref and ref.get('timestamp'):
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                            subplot_titles=['Size of the reference set (normal windows)',
+                                            'Mean entropy of the reference set (the benchmark H&#772;<sup>N</sup>)'])
+        x = pd.to_datetime(ref['timestamp'])
+        fig.add_trace(go.Scatter(x=x, y=ref['pool_size'], mode='lines', line=dict(color=WF_COLOURS['T'], width=1.2),
+                                 showlegend=False), row=1, col=1)
+        fig.add_trace(go.Scatter(x=x, y=ref['centre'], mode='lines', line=dict(color=WF_COLOURS['rho'], width=1.2),
+                                 showlegend=False), row=2, col=1)
+        fig.update_yaxes(title_text='windows', rangemode='tozero', row=1, col=1)
+        fig.update_yaxes(title_text='entropy', row=2, col=1)
+        fig.update_layout(title='Reference Set of the Test Over the Out-of-Sample Period'
+                                '<br><sup>Each tested hour is compared with the normal hours of its own reference set</sup>',
+                          width=1000, height=620)
+        finish(fig, 'walk_forward_reference_set.pdf', legend=False)
     print(f"[plot_walk_forward] saved {len(written)} figures to {outdir}")
     return written
 
@@ -908,20 +1128,47 @@ def plot_walk_forward(summary: dict, outdir: str) -> list:
 # Walk-forward: one row per out-of-sample window, crash episodes, leave-one-episode-out
 # ======================================================================================================================
 
-def fold_windows_frame(res: dict, stamps, fold: int) -> pd.DataFrame:
+def _on_stamps(frame, stamps: pd.DatetimeIndex) -> pd.DataFrame:
+    """Rows of a timestamp-indexed frame (or series) at `stamps`, after putting both in the same time zone."""
+    out = frame.copy()
+    if stamps.tz is not None:
+        out.index = out.index.tz_localize(stamps.tz) if out.index.tz is None else out.index.tz_convert(stamps.tz)
+    elif out.index.tz is not None:
+        out.index = out.index.tz_convert('UTC').tz_localize(None)
+    out = out[~out.index.duplicated(keep='last')]
+    return out.reindex(stamps)
+
+
+def fold_windows_frame(res: dict, stamps, fold: int, crash_state: pd.DataFrame = None,
+                       market_returns: pd.Series = None) -> pd.DataFrame:
     """
     One row per test window of a walk-forward fold, everything the pooled results are computed from:
-    timestamp of the last input, crash label (state one step later), the statistic and its benchmark (centre,
-    critical value per level, p-value), the spectral radius, and per horizon k the target (y_h<k>, eligible_h<k>)
-    and the out-of-sample probability of every logistic model (prob_<model>_h<k>, NaN where the window was not
-    scored at that horizon).
+    timestamp of the last input, crash label (state one step later), the graph entropy H and the statistic with its
+    benchmark (centre, critical value per level, p-value, size / age / post-crash share of the reference set), the
+    spectral radius, and per horizon k the target (y_h<k>, eligible_h<k>) and the out-of-sample probability of every
+    logistic model (prob_<model>_h<k>, NaN where the window was not scored at that horizon).
+    crash_state: its columns (scaled drawdown, realised volatility), observable at the timestamp, are added.
+    market_returns: `ret_next`, the index return over the hour that FOLLOWS the timestamp (the hour a decision taken
+    at the timestamp is exposed to). It is an outcome, used only by the economic evaluation, never as a predictor.
     """
     rep = res['precrash_report']
     bench = rep['benchmark']
-    df = pd.DataFrame({'fold': int(fold) + 1, 'timestamp': pd.DatetimeIndex(stamps),
+    stamps = pd.DatetimeIndex(stamps)
+    df = pd.DataFrame({'fold': int(fold) + 1, 'timestamp': stamps,
                        'label': np.asarray(rep['statistic']['labels'], dtype=float),
+                       'H': np.asarray(rep['statistic'].get('H_candidate_mc_mean',
+                                                            np.full(len(stamps), np.nan)), dtype=float),
                        'T': np.asarray(bench['T'], dtype=float), 'centre': np.asarray(bench['centre'], dtype=float),
                        'p_value': np.asarray(bench['p_value'], dtype=float)})
+    for key in ('pool_size', 'pool_span', 'pool_post_crash'):
+        if key in bench:
+            df[key] = np.asarray(bench[key], dtype=float)
+    if crash_state is not None:
+        state = _on_stamps(crash_state, stamps)
+        for column in state.columns:
+            df[str(column)] = state[column].to_numpy(dtype=float)
+    if market_returns is not None:
+        df['ret_next'] = _on_stamps(market_returns, stamps).to_numpy(dtype=float)
     for a, c in bench['crit'].items():
         df[f'crit_{a:g}'] = np.asarray(c, dtype=float)
     if res.get('rho') is not None and len(res['rho']) == len(df):
@@ -972,7 +1219,7 @@ def episode_table(windows: pd.DataFrame) -> list:
     return rows
 
 
-LOEO_GAINS = (('T', 'rho', 'rho', 'combined'), ('T', 'TGNN', 'fc', 'H_plus_fc'))
+LOEO_GAINS = (('T', 'drawdown', 'state', 'H_plus_state'), ('T', 'rho', 'rho', 'combined'), ('T', 'TGNN', 'fc', 'H_plus_fc'))
 
 
 def _windows_metrics(w: pd.DataFrame, horizons, alpha: float, n_bootstrap: int, block_len: int, seed: int) -> dict:
@@ -1043,7 +1290,7 @@ def write_loeo_report(loeo: dict, path: str) -> str:
              f"refitted. Power at the {st['alpha']:g} level; gains in AUC with one-sided paired block-bootstrap "
              f"p-values ({st['n_bootstrap']} replicates, block length {st['block_len']}).", ""]
     for k in [str(h) for h in st['horizons']]:
-        gains = [g for g in ('T | rho', 'T | TGNN') if full[k].get(g) is not None]
+        gains = [g for g in ('T | drawdown', 'T | rho', 'T | TGNN') if full[k].get(g) is not None]
         lines += [f"## Horizon t+{k}", "",
                   "| removed episode | duration (h) | windows dropped | onset windows left | power | AUC of 𝒯 | "
                   + " | ".join(display_increment(*g.split(' | '), html=False) for g in gains) + " |",
@@ -1077,15 +1324,15 @@ def write_loeo_report(loeo: dict, path: str) -> str:
 
 
 def plot_loeo(loeo: dict, outdir: str, filename: str = 'walk_forward_loeo.pdf') -> str:
-    """Gain in AUC from adding T to rho and to the TGNN at the first horizon, with each episode removed in turn."""
+    """Gain in AUC from adding T to the drawdown, rho and the TGNN at the first horizon, each episode removed in turn."""
     from plotly.subplots import make_subplots
     k = str(loeo['settings']['horizons'][0])
     eps = loeo['episodes']
-    gains = [g for g in ('T | rho', 'T | TGNN') if loeo['full'][k].get(g)]
+    gains = [g for g in ('T | drawdown', 'T | rho', 'T | TGNN') if loeo['full'][k].get(g)]
     fig = make_subplots(rows=1, cols=max(len(gains), 1), shared_yaxes=False, horizontal_spacing=0.1,
                         subplot_titles=[f"{display_increment(*g.split(' | '))}, t+{k}" for g in gains])
     for c, g in enumerate(gains, start=1):
-        colour = WF_COLOURS['rho' if g.endswith('rho') else 'TGNN']
+        colour = WF_COLOURS[g.split(' | ')[1]]
         vals = [e['metrics'][k].get(g) for e in eps]
         x = [e['start'][:10] for e, v in zip(eps, vals) if v]
         y = [v['delta_auc'] for v in vals if v]
@@ -1102,7 +1349,7 @@ def plot_loeo(loeo: dict, outdir: str, filename: str = 'walk_forward_loeo.pdf') 
     fig.update_layout(title='Dependence of the Out-of-Sample Gain in AUC<br>on Individual Crash Episodes'
                             '<br><sup>Each marker removes one episode; dashed line: full sample.<br>Filled marker: p < 0.05 '
                             '(paired block bootstrap); open marker: not significant.</sup>',
-                      width=max(520 * len(gains), 900), height=620, paper_bgcolor='white', plot_bgcolor='white',
+                      width=max(440 * len(gains), 900), height=620, paper_bgcolor='white', plot_bgcolor='white',
                       font=dict(color=WF_INK, size=13), margin=dict(l=70, r=30, t=200, b=140))
     path = os.path.join(outdir, filename)
     fig.write_image(path)
@@ -1133,11 +1380,34 @@ def run_loeo(windows_path: str, outdir: str = None, alpha: float = 0.1, n_bootst
     return loeo
 
 
+def code_provenance() -> dict:
+    """md5 of every source file of the pipeline, the command line, the Python version and the time: written into the
+    walk-forward report and results so every reported number can be traced to the code that produced it."""
+    import hashlib
+    import platform
+    import sys
+    from datetime import datetime, timezone
+    root = os.path.dirname(os.path.abspath(__file__))
+    code = {}
+    for folder in ('', 'NetworkAnalysisTools', 'data_centre'):
+        directory = os.path.join(root, folder)
+        if not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            if name.endswith('.py'):
+                with open(os.path.join(directory, name), 'rb') as fh:
+                    code[os.path.join(folder, name) if folder else name] = hashlib.md5(fh.read()).hexdigest()
+    return {'written': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC'),
+            'command': ' '.join(['python3'] + [os.path.basename(sys.argv[0])] + sys.argv[1:]) if sys.argv else '',
+            'python': platform.python_version(), 'code': code}
+
+
 def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_period: int,
                      start_date: str, end_date: str, n_folds: int = 4, oos_frac: float = 0.5, val_frac: float = 0.2,
                      figures_dir: str = None, mc_samples: int = 30, mc_dropout_p=None, validation_kwargs: dict = None,
                      n_bootstrap: int = 1000, glasso_cache_path: str = 'auto', verbose: bool = True,
-                     pooled_plots: bool = True, loeo: bool = True, **pipeline_kwargs) -> dict:
+                     pooled_plots: bool = True, loeo: bool = True, market_returns: pd.Series = None,
+                     economic_value: bool = True, settings_extra: dict = None, **pipeline_kwargs) -> dict:
     """
     Expanding-window (walk-forward) evaluation of the PreCrash test: run_pipeline is run once per fold
     with the split of walk_forward_split (model retrained on a growing history, tested on the next
@@ -1156,6 +1426,10 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
     (fold_windows_frame); the report gets a table of crash episodes per test block (episode_table), and, unless
     loeo=False, the pooled results are recomputed with each crash episode removed in turn
     (leave_one_episode_out.md / .json / walk_forward_loeo.pdf; rerun alone with `--loeo <parquet file>`).
+    market_returns: the index return of each hour (stamped at its START); with economic_value=True the alarms are
+    turned into a de-risking rule and evaluated (EconomicValue.run_economic_value: economic_value.md / .pdf; rerun
+    alone with `--economic_value <parquet file>`).
+    settings_extra: further settings written into the report and the results (e.g. the crash definition).
     Other keyword arguments are passed to run_pipeline.
     """
     figures_dir = figures_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figures')
@@ -1163,8 +1437,8 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
         glasso_cache_path = os.path.join(figures_dir, 'glasso_fits.pkl')
     vkw = dict(mc_dropout_p_grid=(mc_dropout_p,), n_samples_grid=(mc_samples,), M_values=(mc_samples,))
     vkw.update(validation_kwargs or {})
-    pipeline_kwargs.setdefault('run_ablation', False)
     pipeline_kwargs.setdefault('make_plots', False)
+    crash_state = pipeline_kwargs.get('crash_state')
     model = pipeline_kwargs.pop('network_model_obj', None) or NetworkModel(start_date=start_date, end_date=end_date)
     folds, frames = [], []
     for fold in range(n_folds):
@@ -1180,17 +1454,24 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
             raise RuntimeError(f"walk-forward fold {fold + 1} has an empty test block; use fewer folds.")
         stamps = model.sample_timestamps(model.tgnn_test_loader, which='last_input')
         res.pop('model')                       # the model object is refitted by the next fold
-        frames.append(fold_windows_frame(res, stamps, fold))
+        frames.append(fold_windows_frame(res, stamps, fold, crash_state=crash_state, market_returns=market_returns))
         res.update({'fold': fold, 'n_train': len(model.tgnn_train_indices), 'n_val': len(model.tgnn_val_indices),
                     'n_test': len(model.tgnn_test_indices), 'test_start': str(stamps[0]), 'test_end': str(stamps[-1])})
         folds.append(res)
-    pooled = pool_walk_forward(folds, n_bootstrap=n_bootstrap)
+    first_stamps = pd.DatetimeIndex(frames[0]['timestamp'])
+    step = first_stamps.to_series().diff().median() if len(first_stamps) > 1 else pd.Timedelta(hours=1)
+    steps_per_day = float(pd.Timedelta(days=1) / step) if step and step > pd.Timedelta(0) else 24.0
+    pooled = pool_walk_forward(folds, n_bootstrap=n_bootstrap, steps_per_day=steps_per_day)
     first = folds[0]['precrash_report']['settings']
     settings = {'n_folds': n_folds, 'oos_frac': oos_frac, 'val_frac': val_frac, 'embargo': model.tgnn_embargo,
                 'statistic_source': model.statistic_source, 'block_len': int(first['block_len']),
                 'te_surrogates': int(first.get('te_surrogates') or 0),
                 'te_edge_filter': first.get('te_edge_filter', 'quantile'), 'te_fdr_q': float(first.get('te_fdr_q', 0.05)),
-                'te_pvalue_method': first.get('te_pvalue_method', 'empirical')}
+                'te_pvalue_method': first.get('te_pvalue_method', 'empirical'),
+                'benchmark_window': first.get('benchmark_window'),
+                'benchmark_exclusion': int(first.get('benchmark_exclusion') or 0), 'steps_per_day': steps_per_day,
+                **(settings_extra or {})}
+    provenance = code_provenance()
     windows = pd.concat(frames, ignore_index=True)
     windows_path = os.path.join(figures_dir, 'walk_forward_windows.parquet')
     os.makedirs(figures_dir, exist_ok=True)
@@ -1198,9 +1479,16 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
     print(f"[run_walk_forward] saved {len(windows)} out-of-sample windows to {windows_path}")
     episodes = episode_table(windows)
     path = write_walk_forward_report(folds, pooled, settings, os.path.join(figures_dir, 'walk_forward_report.md'),
-                                     episodes=episodes)
+                                     episodes=episodes, windows=windows, provenance=provenance)
     summary = walk_forward_summary(folds, pooled, settings)
     summary['episodes'] = episodes
+    summary['provenance'] = provenance
+    ref = windows[['timestamp', 'pool_size', 'centre'] + [c for c in ('pool_post_crash',) if c in windows]].copy() \
+        if 'pool_size' in windows else None
+    if ref is not None:
+        summary['reference_set'] = {'timestamp': [str(t) for t in ref['timestamp']],
+                                    **{c: [None if not np.isfinite(v) else round(float(v), 6) for v in ref[c]]
+                                       for c in ref.columns if c != 'timestamp'}}
     results_path = os.path.join(figures_dir, 'walk_forward_results.json')
     with open(results_path, 'w') as fh:
         json.dump(summary, fh, indent=1)
@@ -1220,9 +1508,17 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
         except Exception as exc:                      # the pooled results are saved: LOEO can be rerun on its own
             print(f"[run_walk_forward] WARNING: leave-one-episode-out failed ({type(exc).__name__}: {exc}); rerun "
                   f"with: python main.py --loeo {windows_path}")
+    economic = None
+    if economic_value and 'ret_next' in windows and windows['ret_next'].notna().any():
+        try:
+            economic = run_economic_value(windows, outdir=figures_dir, steps_per_day=steps_per_day,
+                                          make_plots=pooled_plots)
+        except Exception as exc:                      # the pooled results are saved: rerun on its own
+            print(f"[run_walk_forward] WARNING: economic evaluation failed ({type(exc).__name__}: {exc}); rerun with: "
+                  f"python main.py --economic_value {windows_path}")
     return {'folds': folds, 'pooled': pooled, 'settings': settings, 'report_path': path, 'summary': summary,
             'results_path': results_path, 'figure_paths': figure_paths, 'windows_path': windows_path,
-            'episodes': episodes, 'loeo': loeo_result}
+            'episodes': episodes, 'loeo': loeo_result, 'economic_value': economic}
 
 
 def report_series_coverage(network_table: pd.DataFrame, window_bars: int, graph_freq=None) -> pd.DataFrame:
@@ -1272,7 +1568,9 @@ def wide_network_table(network_table) -> pd.DataFrame:
     table = table.set_index(['underlying_name', 'timestamp'])
     long = table.stack().reset_index([0, -1]).rename(columns={'level_2': 'features', 0: 'values'})
     wide = pd.pivot(long, columns=['underlying_name', 'features'], values='values').sort_index()
-    return wide.dropna(axis=1, how='all')
+    # a fixed column order: the row order coming out of polars is not deterministic, and the column order enters the
+    # graphs' node order and the key of the transfer-entropy cache
+    return wide.dropna(axis=1, how='all').sort_index(axis=1)
 
 
 def crash_definition_kwargs(args) -> dict:
@@ -1398,8 +1696,33 @@ def build_inputs(args, cache_dir: str = None, details: dict = None) -> dict:
                   te_cache_path=None if args.no_glasso_cache else os.path.join(cache_dir, te_cache_name(args, window_bars)),
                   statistic_source='observed', entropy_top_k=args.entropy_top_k,
                   benchmark_window=int(round(args.benchmark_window_days * graphs_per_day)) or None,
-                  crash_state=label_reader_obj.drawdown[['scaled_drawdown', 'realised_volatility']])
+                  benchmark_exclusion=int(round((getattr(args, 'benchmark_exclusion_hours', 0) or 0)
+                                                * graphs_per_day / 24)),
+                  crash_state=label_reader_obj.drawdown[['scaled_drawdown', 'realised_volatility']],
+                  use_tgnn=not getattr(args, 'skip_tgnn', False))
+    onset_max = getattr(args, 'onset_max_drawdown', None)
+    if onset_max:
+        # an onset counts only from a calm market: scaled drawdown above -c * kappa (the crash state is <= -kappa)
+        scaled = label_reader_obj.drawdown['scaled_drawdown']
+        common['onset_calm'] = (scaled > -float(onset_max) * float(label_reader_obj.kappa)) & scaled.notna()
+        print(f"[main] calm onsets: a window counts towards power and the incremental-value test only if its scaled "
+              f"drawdown is above -{onset_max:g} kappa = {-float(onset_max) * label_reader_obj.kappa:.3f} "
+              f"({float(common['onset_calm'].mean()):.1%} of the bars)")
+    if getattr(args, 'skip_tgnn', False):
+        common['n_epochs'] = 1
+    if details is not None:
+        details['market_returns'] = label_reader_obj.drawdown['market_returns']
+        details['onset_max_drawdown'] = float(onset_max) if onset_max else None
     return common
+
+
+def walk_forward_extras(args, details: dict) -> dict:
+    """The arguments of run_walk_forward that come from build_inputs' `details` rather than run_pipeline's."""
+    extra = {'market_returns': details.get('market_returns')}
+    settings = {key: details[key] for key in ('crash_share', 'kappa', 'onset_max_drawdown') if details.get(key) is not None}
+    if settings:
+        extra['settings_extra'] = settings
+    return extra
 
 
 # One design choice changed at a time. A variant equal to the baseline (e.g. 'edge test: per-edge quantile' when the
@@ -1413,12 +1736,15 @@ ROBUSTNESS_VARIANTS = [('baseline', {}),
                        ('crash hold 3 hours', {'crash_hold_hours': 3}),
                        ('crash hold 12 hours', {'crash_hold_hours': 12}),
                        ('noise floor 100 shuffles', {'te_surrogates': 100}),
-                       ('noise floor 1000 shuffles', {'te_surrogates': 1000}),
                        ('edge test: per-edge quantile', {'te_edge_filter': 'quantile'}),
-                       ('edge test: FDR 5%, 1000 shuffles', {'te_edge_filter': 'fdr', 'te_fdr_q': 0.05,
-                                                             'te_surrogates': 1000}),
+                       ('edge test: per-edge quantile, 20 shuffles (original)', {'te_edge_filter': 'quantile',
+                                                                                 'te_surrogates': 20}),
                        ('window 12 hours', {'window_hours': 12}),
-                       ('window 48 hours', {'window_hours': 48})]
+                       ('window 48 hours', {'window_hours': 48}),
+                       # onsets from a calm market only: the drawdown cannot predict them mechanically
+                       ('calm onsets (drawdown above -kappa/2)', {'onset_max_drawdown': 0.5}),
+                       ('reference set without the day after a crash', {'benchmark_exclusion_hours': 24}),
+                       ('no option nodes', {'use_options': False})]
 
 
 def robustness_row(name: str, summary: dict) -> dict:
@@ -1431,9 +1757,12 @@ def robustness_row(name: str, summary: dict) -> dict:
         p = (summary['power'].get('0.1') or {}).get(str(k))
         inc = summary['incremental'].get(str(k)) or {}
         gain = (inc.get('increments') or {}).get('T | rho')
+        gain_dd = (inc.get('increments') or {}).get('T | drawdown')
         row['by_horizon'][str(k)] = {
             'onsets': p and p['n_episodes'], 'power_10': p and p['power'], 'fpr_10': p and p['false_positive_rate'],
             'auc_T': summary['auc_T'].get(str(k)), 'auc_rho': (inc.get('auc') or {}).get('rho'),
+            'auc_drawdown': (inc.get('auc') or {}).get('drawdown'),
+            'gain_T_over_drawdown': gain_dd and gain_dd['delta_auc'], 'p_drawdown': gain_dd and gain_dd['p'],
             'gain_T_over_rho': gain and gain['delta_auc'], 'p': gain and gain['p']}
     return row
 
@@ -1450,15 +1779,18 @@ def write_robustness_report(rows: list, path: str) -> str:
                      + (f"[{f(ci[0])}, {f(ci[1])}]" if ci else 'n/a') + " |")
     for k in rows[0]['by_horizon']:
         lines += ["", f"## Horizon t+{k}", "",
-                  "| variant | crash episodes | power at 10% | false-positive rate | AUC of 𝒯 | AUC of ρ | "
-                  "gain of 𝒯 added to ρ | p-value |", "|---|---|---|---|---|---|---|---|"]
+                  "| variant | crash episodes | power at 10% | false-positive rate | AUC of 𝒯 | AUC of drawdown | "
+                  "AUC of ρ | gain of 𝒯 added to drawdown | p-value | gain of 𝒯 added to ρ | p-value |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in rows:
             h = r['by_horizon'].get(k, {})
             lines.append(f"| {r['variant']} | {h.get('onsets', 'n/a')} | {f(h.get('power_10'))} | {f(h.get('fpr_10'))} | "
-                         f"{f(h.get('auc_T'))} | {f(h.get('auc_rho'))} | {f(h.get('gain_T_over_rho'), '+.3f')} | "
-                         f"{f(h.get('p'))} |")
-    lines += ["", "Changing the crash share changes which dates are crashes, so those rows answer a slightly "
-              "different question from the baseline. The p-values are not adjusted for the number of rows."]
+                         f"{f(h.get('auc_T'))} | {f(h.get('auc_drawdown'))} | {f(h.get('auc_rho'))} | "
+                         f"{f(h.get('gain_T_over_drawdown'), '+.3f')} | {f(h.get('p_drawdown'))} | "
+                         f"{f(h.get('gain_T_over_rho'), '+.3f')} | {f(h.get('p'))} |")
+    lines += ["", "Changing the crash share changes which dates are crashes, and the calm-onset row changes which "
+              "onsets are scored, so those rows answer a slightly different question from the baseline. The p-values "
+              "are not adjusted for the number of rows."]
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w') as fh:
         fh.write('\n'.join(lines) + '\n')
@@ -1536,7 +1868,7 @@ def crash_episode_stats(labels: pd.Series) -> dict:
             'duration_max': float(durations.max()) if len(durations) else float('nan')}
 
 
-SENSITIVITY_GAINS = (('T', 'rho'), ('T', 'TGNN'), ('rho', 'T'), ('TGNN', 'T'))
+SENSITIVITY_GAINS = (('T', 'drawdown'), ('T', 'rho'), ('T', 'TGNN'), ('rho', 'T'), ('TGNN', 'T'))
 
 
 def sensitivity_row(details: dict, summary: dict) -> dict:
@@ -1552,7 +1884,7 @@ def sensitivity_row(details: dict, summary: dict) -> dict:
         row['by_horizon'][k] = {
             'oos_episodes': p.get('n_episodes'), 'power_10': p.get('power'), 'power_10_ci': p.get('ci'),
             'fpr_10': p.get('false_positive_rate'), 'auc_T': summary['auc_T'].get(k),
-            'auc': {m: (inc.get('auc') or {}).get(m) for m in ('rho', 'TGNN', 'volatility')},
+            'auc': {m: (inc.get('auc') or {}).get(m) for m in ('rho', 'TGNN', 'volatility', 'drawdown')},
             'gains': {f'{a} | {g}': increments.get(f'{a} | {g}') for a, g in SENSITIVITY_GAINS}}
     return row
 
@@ -1583,15 +1915,17 @@ def write_sensitivity_report(rows: list, path: str) -> str:
     for k in rows[0]['by_horizon']:
         lines += ["", f"## Horizon t+{k}", "",
                   f"| crash share | out-of-sample episodes | power at 10% (95% CI) | false-positive rate | AUC of {T_TEXT} | "
-                  f"AUC of {RHO_TEXT} | AUC of TGNN | {T_TEXT} added to {RHO_TEXT} | {T_TEXT} added to TGNN | "
-                  f"{RHO_TEXT} added to {T_TEXT} | TGNN added to {T_TEXT} |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+                  f"AUC of drawdown | AUC of {RHO_TEXT} | AUC of TGNN | {T_TEXT} added to drawdown | "
+                  f"{T_TEXT} added to {RHO_TEXT} | {T_TEXT} added to TGNN | "
+                  f"{RHO_TEXT} added to {T_TEXT} | TGNN added to {T_TEXT} |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in rows:
             h = r['by_horizon'].get(k, {})
             ci = h.get('power_10_ci')
             g = h.get('gains') or {}
             lines.append(f"| {pct(r['crash_share'])} | {h.get('oos_episodes', 'n/a')} | {f(h.get('power_10'))}"
                          + (f" [{f(ci[0])}, {f(ci[1])}]" if ci else '') + f" | {f(h.get('fpr_10'))} | "
-                         f"{f(h.get('auc_T'))} | {f((h.get('auc') or {}).get('rho'))} | {f((h.get('auc') or {}).get('TGNN'))} | "
+                         f"{f(h.get('auc_T'))} | {f((h.get('auc') or {}).get('drawdown'))} | "
+                         f"{f((h.get('auc') or {}).get('rho'))} | {f((h.get('auc') or {}).get('TGNN'))} | "
                          + " | ".join(gain(g.get(f'{a} | {b}')) for a, b in SENSITIVITY_GAINS) + " |")
     lines += ["", "Gains are out-of-sample changes in AUC with one-sided paired block-bootstrap p-values, not adjusted "
               "for the number of shares. The crash share was not chosen on these results."]
@@ -1667,7 +2001,7 @@ def plot_crash_share_sensitivity(rows: list, outdir: str, baseline: float = 0.10
                              marker=dict(size=7, symbol='square', color=WF_MUTED)), row=2, col=1)
     fig.update_yaxes(title_text='Rejection rate', rangemode='tozero', row=2, col=1)
     # (d) gains of T over its competitors
-    for given in ('rho', 'TGNN'):
+    for given in ('drawdown', 'rho', 'TGNN'):
         for dash, k in zip(dashes, horizons):
             res = [(r['by_horizon'][k].get('gains') or {}).get(f'T | {given}') for r in rows]
             if not any(res):
@@ -1721,6 +2055,7 @@ def run_crash_share_sensitivity(args, shares=CRASH_SHARE_GRID, n_epochs: int = N
         try:
             details = {}
             common = build_inputs(a, cache_dir=base, details=details)
+            details.pop('market_returns', None)            # not needed per share, and not JSON
             common.pop('make_plots')
             if n_epochs:
                 common['n_epochs'] = n_epochs
@@ -1859,6 +2194,106 @@ def run_null_network(args, n_windows: int = 200) -> list:
     return rows
 
 
+def _graph_null_hour(network_table: pd.DataFrame, ts, window_bars: int, n_surrogates: int, edge_filter: str,
+                     fdr_q: float, pvalue_method: str, n_shuffles: int, top_k, seed: int) -> dict:
+    """The observed graph of one hour and `n_shuffles` graphs of the same window with EVERY series shuffled in time."""
+    from NetworkAnalysisTools.Models import transfer_entropy_matrix
+    pos = network_table.index.searchsorted(ts, side='left')
+    window = network_table.iloc[max(0, pos - window_bars):pos]
+    window = window.loc[:, window.notna().all(axis=0)]
+    if window.shape[1] < 2 or len(window) <= 30:
+        return None
+    rng = np.random.default_rng(seed)
+    kw = dict(n_surrogates=n_surrogates, edge_filter=edge_filter, fdr_q=fdr_q, pvalue_method=pvalue_method)
+
+    def summary(te):
+        te = np.array(te, dtype=float)
+        np.fill_diagonal(te, 0.0)
+        return int((te > 0).sum()), graph_entropy(te, top_k=top_k, normalise='size')
+
+    observed = summary(transfer_entropy_matrix(window, seed=seed, **kw).to_numpy())
+    null = []
+    for b in range(n_shuffles):
+        shuffled = pd.DataFrame({c: rng.permutation(window[c].to_numpy()) for c in window.columns}, index=window.index)
+        null.append(summary(transfer_entropy_matrix(shuffled, seed=seed + 1 + b, **kw).to_numpy()))
+    return {'n_nodes': int(window.shape[1]), 'observed': observed, 'null': null}
+
+
+def run_graph_null(args, n_hours: int = 200, n_shuffles: int = 5, seed: int = 0) -> dict:
+    """
+    Graph-level calibration of the edge test (review point 7). For `n_hours` randomly drawn hours, the graph is
+    rebuilt `n_shuffles` times on the same window with EVERY series shuffled in time, which destroys all lagged
+    dependence: every edge of such a graph is spurious. Reports, under the current edge test (--te_surrogates,
+    --te_edge_filter, --te_fdr_q): the share of null graphs with at least one edge (graph-level false-positive rate),
+    their number of edges and entropy, and how the observed graphs compare (edges and entropy against the null).
+    Writes <figures_dir>/graph_null/graph_null_report.md and .json.
+    """
+    common = build_inputs(args)
+    network_table, window_bars = common['network_table'], common['window_bars']
+    step = pd.to_timedelta(args.graph_freq or args.freq)
+    stamps = network_table.index[network_table.index == network_table.index.floor(step)]
+    stamps = stamps[network_table.index.get_indexer(stamps) >= window_bars]
+    rng = np.random.default_rng(seed)
+    chosen = sorted(rng.choice(len(stamps), size=min(n_hours, len(stamps)), replace=False))
+    from joblib import Parallel, delayed
+    print(f"[graph_null] {len(chosen)} hours x {n_shuffles} fully shuffled graphs, {args.te_surrogates} shuffles per edge, "
+          f"edge test {args.te_edge_filter}")
+    hours = Parallel(n_jobs=args.cpu_count)(
+        delayed(_graph_null_hour)(network_table, stamps[i], window_bars, args.te_surrogates, args.te_edge_filter,
+                                  args.te_fdr_q, args.te_pvalue_method, n_shuffles, args.entropy_top_k or None,
+                                  seed + 1000 * j) for j, i in enumerate(chosen))
+    hours = [h for h in hours if h]
+    if not hours:
+        raise RuntimeError("no hour had a complete estimation window")
+    obs_edges = np.array([h['observed'][0] for h in hours], dtype=float)
+    obs_H = np.array([h['observed'][1] for h in hours], dtype=float)
+    null_edges = np.array([e for h in hours for e, _ in h['null']], dtype=float)
+    null_H = np.array([v for h in hours for _, v in h['null']], dtype=float)
+    q95_edges = float(np.quantile(null_edges, 0.95))
+    defined = null_H[np.isfinite(null_H)]
+    n_nodes = int(np.median([h['n_nodes'] for h in hours]))
+    res = {'settings': {'n_hours': len(hours), 'n_shuffles': n_shuffles, 'te_surrogates': int(args.te_surrogates),
+                        'te_edge_filter': args.te_edge_filter, 'te_fdr_q': float(args.te_fdr_q),
+                        'te_pvalue_method': args.te_pvalue_method, 'n_nodes': n_nodes},
+           'null': {'share_graphs_with_edge': float(np.mean(null_edges > 0)), 'mean_edges': float(null_edges.mean()),
+                    'q95_edges': q95_edges, 'share_undefined_entropy': float(np.mean(~np.isfinite(null_H))),
+                    'mean_entropy': float(defined.mean()) if len(defined) else None,
+                    'q95_entropy': float(np.quantile(defined, 0.95)) if len(defined) else None},
+           'observed': {'mean_edges': float(obs_edges.mean()), 'share_empty': float(np.mean(obs_edges == 0)),
+                        'share_undefined_entropy': float(np.mean(~np.isfinite(obs_H))),
+                        'mean_entropy': float(np.nanmean(obs_H)) if np.isfinite(obs_H).any() else None,
+                        'share_edges_above_null_q95': float(np.mean(obs_edges > q95_edges))}}
+    f = lambda x, s_='.3f': 'n/a' if x is None else format(x, s_)
+    nl, ob = res['null'], res['observed']
+    lines = ["# Edge test -- graph-level null on the real data", "",
+             f"{len(hours)} randomly drawn hours; graphs of about {n_nodes} series ({n_nodes * (n_nodes - 1)} possible "
+             f"edges) estimated on {window_bars} bars with {args.te_surrogates} shuffles per edge and the "
+             f"{args.te_edge_filter} edge test" + (f" at {args.te_fdr_q:g}" if args.te_edge_filter != 'quantile' else '')
+             + f". Each window is also rebuilt {n_shuffles} times with every series shuffled in time, which keeps each "
+             "series' distribution but destroys all lagged dependence, so every edge of those graphs is spurious.", "",
+             "| | graphs with any edge | edges per graph | 95% quantile of edges | entropy undefined | mean entropy |",
+             "|---|---|---|---|---|---|",
+             f"| fully shuffled (null) | {f(nl['share_graphs_with_edge'], '.1%')} | {f(nl['mean_edges'], '.2f')} | "
+             f"{f(nl['q95_edges'], '.0f')} | {f(nl['share_undefined_entropy'], '.1%')} | {f(nl['mean_entropy'])} |",
+             f"| observed | {f(1 - ob['share_empty'], '.1%')} | {f(ob['mean_edges'], '.2f')} | | "
+             f"{f(ob['share_undefined_entropy'], '.1%')} | {f(ob['mean_entropy'])} |", "",
+             f"Share of observed graphs with more edges than the 95% quantile of the null: "
+             f"{f(ob['share_edges_above_null_q95'], '.1%')}.", "",
+             "\"Graphs with any edge\" under the null is the graph-level false-positive rate of the edge test (its "
+             "family-wise error rate when no flow is real). The entropy of a graph with no edge is undefined, so such "
+             "hours are not tested; the share of observed graphs in that case is the share of hours the test cannot "
+             "use under this edge test.", ""]
+    outdir = os.path.join(args.figures_dir or 'figures', 'graph_null')
+    os.makedirs(outdir, exist_ok=True)
+    with open(os.path.join(outdir, 'graph_null_report.md'), 'w') as fh:
+        fh.write('\n'.join(lines))
+    with open(os.path.join(outdir, 'graph_null.json'), 'w') as fh:
+        json.dump(res, fh, indent=1)
+    print(f"[graph_null] saved {os.path.join(outdir, 'graph_null_report.md')}")
+    export_latex(os.path.join(outdir, 'graph_null_report.md'))
+    return res
+
+
 def run_simulation(figures_dir: str, make_plots: bool = True, **design) -> dict:
     """
     Monte Carlo study of the PreCrash test on simulated data with a known structure, for networks of increasing
@@ -1879,16 +2314,20 @@ def run_simulation(figures_dir: str, make_plots: bool = True, **design) -> dict:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The command line of main.py (also used by the tests to build the same settings)."""
+    """
+    The command line of main.py (also used by the tests to build the same settings). The DEFAULTS are the thesis
+    configuration (walk-forward over 2023-2025, 1000 shuffles with a 5% false-discovery-rate edge test, option
+    nodes), so a run without flags reproduces the reported numbers; every departure must be asked for explicitly.
+    """
     parser = argparse.ArgumentParser(description='Script running all analyses presented in the paper')
     parser.add_argument('--target_path', type=str, help='Target directory to read data from.', default='./data_centre')
-    parser.add_argument('--start_date', help='Start date', default='2024-01-01', type=str)
+    parser.add_argument('--start_date', help='Start date', default='2023-01-01', type=str)
     parser.add_argument('--end_date', help='End date', default='2026-01-01', type=str)
     parser.add_argument('--freq', default='5m', type=str,
                         help='Bar size of the series the graphs are estimated on (polars notation: 5m, 1h). '
                              'Default 5m.')
     parser.add_argument('--cpu_count', type=int, default=2,
-                        help='Number of processes to use for the GLASSO training loop.')
+                        help='Number of parallel processes (GLASSO fits, transfer-entropy graphs, option chains).')
     parser.add_argument('--L', type=int, default=7,
                         help='Number of consecutive graphs in each input sequence (7 = the last 7 hours of hourly '
                              'graphs). It sets the estimation window (L days) only when --window_hours is 0.')
@@ -1896,14 +2335,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Share of training-period bars in the crash state; sets the threshold of the '
                              'volatility-scaled drawdown that defines a crash (see add_drawdown_dummy).')
     parser.add_argument('--no_plots', action='store_true', help='Skip writing PDF figures.')
-    parser.add_argument('--horizons_steps', type=int, nargs='+', default=[1, 2, 3],
-                        help='Forecast horizons, in bars of --freq, at which power is reported.')
+    parser.add_argument('--horizons_steps', type=int, nargs='+', default=[1, 6, 12, 24],
+                        help='Forecast horizons, in graph steps (hours with --graph_freq 1h), at which power and the '
+                             'incremental-value test are reported. Default 1 6 12 24.')
     parser.add_argument('--alpha_levels', type=float, nargs='+', default=[0.01, 0.05, 0.1],
                         help='Significance levels of the Crash test.')
-    parser.add_argument('--val_frac', type=float, default=0.2,
-                        help='Share of samples in the validation block (estimates H_bar^N and F_0).')
+    parser.add_argument('--val_frac', type=float, default=0.1,
+                        help='Share of samples in the validation block (model selection and the start of the '
+                             'benchmark). Default 0.1.')
     parser.add_argument('--figures_dir', type=str, default='./figures_pooled',
-                        help='Where figures and precrash_report.md are written (default: ./figures next to this file).')
+                        help='Where the reports, results and figures are written. Default ./figures_pooled.')
     parser.add_argument('--entropy_top_k', type=int, default=0,
                         help='Graph entropy uses each node\'s top-k outgoing edges (default 0 = every edge that '
                              'survives the noise floor).')
@@ -1916,16 +2357,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Spacing of the graphs and of the crash labels. Default 1h; must not be finer than '
                              '--freq.')
     parser.add_argument('--window_hours', type=float, default=24,
-                        help='Hours of data each graph is estimated on. Default 24; 0 = L days (the earlier '
-                             'behaviour).')
-    parser.add_argument('--te_surrogates', type=int, default=20,
-                        help='Noise floor for transfer entropy: keep an edge only if it exceeds the 95th percentile '
-                             'of this many time-shuffles of the source series (default 20; 0 = off, every edge '
-                             'kept).')
-    parser.add_argument('--te_edge_filter', type=str, default='quantile', choices=['quantile', 'fdr', 'bonferroni'],
-                        help='How an edge survives the noise floor: quantile = above the 95%% quantile of its own '
-                             'shuffles (default, every edge screened separately); fdr = Benjamini-Hochberg across the '
-                             'edges of each graph at --te_fdr_q; bonferroni = family-wise at --te_fdr_q.')
+                        help='Hours of data each graph is estimated on. Default 24; 0 = L days.')
+    parser.add_argument('--te_surrogates', type=int, default=1000,
+                        help='Noise floor for transfer entropy: number of time-shuffles of the source series each '
+                             'edge is compared with (default 1000; 0 = off, every edge kept).')
+    parser.add_argument('--te_edge_filter', type=str, default='fdr', choices=['quantile', 'fdr', 'bonferroni'],
+                        help='How an edge survives the noise floor: fdr = Benjamini-Hochberg across the edges of each '
+                             'graph at --te_fdr_q (default); quantile = above the 95%% quantile of its own shuffles '
+                             '(every edge screened separately, the original rule); bonferroni = family-wise at '
+                             '--te_fdr_q.')
     parser.add_argument('--te_fdr_q', type=float, default=0.05,
                         help='False-discovery rate (fdr) or family-wise level (bonferroni) of the edge test.')
     parser.add_argument('--te_pvalue_method', type=str, default='empirical', choices=['empirical', 'normal'],
@@ -1943,16 +2383,34 @@ def build_parser() -> argparse.ArgumentParser:
                         help='With --use_options: restrict the SVIX nodes to these underlyings (e.g. BTC ETH). Default: '
                              'every asset with option chains. At each bar the crypto SVIX is the equally weighted '
                              'average over the underlyings available at that bar; the nodes appear once in the network.')
-    parser.add_argument('--use_options', action='store_true',
+    parser.add_argument('--use_options', action=argparse.BooleanOptionalAction, default=True,
                         help='Add three option-implied nodes to the network: SVIX at 1 day, 1 week and 1 month from '
                              'the daily option chains (<asset>/<year>/options/<date>) of --svix_underlyings; computed '
-                             'in parallel and cached in <figures_dir>/svix_cache. Off by default (12 nodes).')
+                             'in parallel and cached in <figures_dir>/svix_cache. On by default (15 nodes); '
+                             '--no-use_options gives the 12 market nodes only.')
     parser.add_argument('--walk_forward_folds', type=int, default=6,
                         help='Expanding-window evaluation: retrain the model this many times on a growing history, '
                              'each time testing on the next block, and pool the test blocks (writes '
-                             'walk_forward_report.md). Default 4; 0 = single train / validation / test split.')
-    parser.add_argument('--oos_frac', type=float, default=0.5,
-                        help='Walk-forward only: share of the sample covered by the pooled test blocks.')
+                             'walk_forward_report.md). Default 6; 0 = single train / validation / test split.')
+    parser.add_argument('--oos_frac', type=float, default=0.7,
+                        help='Walk-forward only: share of the sample covered by the pooled test blocks. Default 0.7.')
+    parser.add_argument('--onset_max_drawdown', type=float, default=None,
+                        help='Calm onsets: a window counts towards power and the incremental-value test only if its '
+                             'scaled drawdown is above -c * kappa (e.g. 0.5), so that onsets the current drawdown '
+                             'predicts mechanically (market already near the threshold) are left out. Default: off.')
+    parser.add_argument('--benchmark_exclusion_hours', type=float, default=0,
+                        help='Normal hours within this many hours after a crash hour never enter the reference set of '
+                             'the test (default 0 = none).')
+    parser.add_argument('--skip_tgnn', action='store_true',
+                        help='Train the TGNN for one epoch only and leave its crash probability out of the '
+                             'incremental-value test (the statistic does not use it); for quick sensitivity runs.')
+    parser.add_argument('--economic_value', type=str, default=None,
+                        help='Path to a walk_forward_windows.parquet: rerun the economic evaluation of the alarms '
+                             '(de-risking backtest, economic_value.md) next to it and exit.')
+    parser.add_argument('--graph_null', action='store_true',
+                        help='Graph-level null of the edge test: rebuild the graphs of randomly drawn hours with EVERY '
+                             'series shuffled in time (no flow is real) and compare their edges and entropy with the '
+                             'observed graphs; writes graph_null/graph_null_report.md. Uses --stability_hours.')
     parser.add_argument('--replot', type=str, default=None,
                         help='Path to a walk_forward_results.json: redraw the pooled figures next to it and exit '
                              '(nothing is recomputed).')
@@ -2014,6 +2472,13 @@ if __name__ == '__main__':
     if args.surrogate_stability:
         run_surrogate_stability(args, n_hours=args.stability_hours)
         raise SystemExit(0)
+    if args.graph_null:
+        run_graph_null(args, n_hours=args.stability_hours)
+        raise SystemExit(0)
+    if args.economic_value:
+        run_economic_value(pd.read_parquet(args.economic_value),
+                           outdir=os.path.dirname(os.path.abspath(args.economic_value)), make_plots=not args.no_plots)
+        raise SystemExit(0)
     if args.replot:
         with open(args.replot) as fh:
             plot_walk_forward(json.load(fh), args.figures_dir or os.path.dirname(os.path.abspath(args.replot)))
@@ -2031,9 +2496,11 @@ if __name__ == '__main__':
         run_crash_share_sensitivity(args, shares=args.crash_shares, n_epochs=args.sensitivity_epochs,
                                     make_plots=not args.no_plots)
         raise SystemExit(0)
-    common = build_inputs(args)
+    details = {}
+    common = build_inputs(args, details=details)
     if args.walk_forward_folds:
         pooled_plots = common.pop('make_plots')
-        run_walk_forward(pooled_plots=pooled_plots, n_folds=args.walk_forward_folds, oos_frac=args.oos_frac, **common)
+        run_walk_forward(pooled_plots=pooled_plots, n_folds=args.walk_forward_folds, oos_frac=args.oos_frac,
+                         **walk_forward_extras(args, details), **common)
     else:
         run_pipeline(test_frac=args.test_frac, **common)

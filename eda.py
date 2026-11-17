@@ -4,7 +4,6 @@ from io import StringIO
 from pathlib import Path
 import re
 from typing import Optional, Tuple, Union
-
 import networkx as nx
 import numpy as np
 import pandas as pd
@@ -13,25 +12,29 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import polars as pl
 import torch
-
-from config import (
-    DATE_FORMAT,
-    FEATURE_NAME_MAPPING,
-    HEIGHT,
-    LABEL_AXIS_FONT_SIZE,
-    SYMBOLS,
-    TITLE_FONT_SIZE,
-    WIDTH,
-)
-from data_centre.DataProcessing import DataReader, _kept_assets, add_drawdown_dummy, MARKET_NODE
-
-# legend group of the market-level option-implied nodes (one SVIX node per maturity, not one per asset)
+from config import DATE_FORMAT, FEATURE_NAME_MAPPING, HEIGHT, LABEL_AXIS_FONT_SIZE, SYMBOLS, TITLE_FONT_SIZE, WIDTH
+from data_centre.DataProcessing import DataReader, _kept_assets, add_drawdown_dummy, MARKET_NODE, svix_series, \
+    _standardise_timestamp
 MARKET_LABEL = "Crypto options"
 from NetworkAnalysisTools.Models import transfer_entropy_matrix
-
 MARKETS = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"]
 NODE_SIZE = 18            # marker diameter of the network nodes (px)
 NODE_LABEL_SIZE = 15      # font size of the node labels (px)
+
+
+# summary statistics of the EDA table, in column order (quantiles with linear interpolation, as numpy/pandas)
+EDA_STATS = ["Total", "Mean", "Min", "P25", "P50", "P75", "Max"]
+EDA_STAT_HEADERS = {"Total": "Total", "Mean": "Mean", "Min": "Min", "P25": r"25\% Perct.", "P50": r"50\% Perct.",
+                    "P75": r"75\% Perct.", "Max": "Max"}
+
+
+def _stat_expressions(column: str, total: pl.Expr) -> list:
+    """Polars aggregations for EDA_STATS on `column`; `total` gives the Total column."""
+    value = pl.col(column)
+    return [total.alias("Total"), value.mean().alias("Mean"), value.min().alias("Min"),
+            value.quantile(0.25, interpolation="linear").alias("P25"),
+            value.quantile(0.50, interpolation="linear").alias("P50"),
+            value.quantile(0.75, interpolation="linear").alias("P75"), value.max().alias("Max")]
 
 
 def compute_eda_per_type(
@@ -53,12 +56,24 @@ def compute_eda_per_type(
             f"*/*/{eda_type}/{date.strftime(DATE_FORMAT)}"
         )
     ]
-    tmp = pl.scan_parquet(source=paths) if eda_type != "perpetuals" else None
+    tmp = None
     drawdown = None
 
     if eda_type == "spot":
-        tmp = tmp.select(["timestamp", "symbol", "mid_price[0]"]).rename(
-            {"symbol": "underlying_name", "mid_price[0]": "underlying_price"}
+        # one scan per file, cast to one schema: mid_price[0] is Float32 on some days and Float64 on others, which
+        # makes a single scan over all files fail (as in DataReader)
+        tmp = pl.concat(
+            [
+                _standardise_timestamp(pl.scan_parquet(path).select(
+                    [
+                        pl.col("timestamp"),
+                        pl.col("symbol").cast(pl.Utf8).alias("underlying_name"),
+                        pl.col("mid_price[0]").cast(pl.Float64, strict=False).alias("underlying_price"),
+                    ]
+                ))
+                for path in paths
+            ],
+            how="vertical_relaxed",
         )
         tmp = tmp.filter(_kept_assets())
         tmp = tmp.with_columns(
@@ -92,12 +107,7 @@ def compute_eda_per_type(
         drawdown = drawdown.with_columns(pl.lit("").alias("underlying_name"))
         drawdown = drawdown.sort("underlying_name")
         drawdown = drawdown.group_by("underlying_name").agg(
-            [
-                pl.sum("drawdown_dummy").alias("Total"),
-                pl.col("drawdown").min().alias("Min"),
-                pl.col("drawdown").mean().alias("Mean"),
-                pl.col("drawdown").max().alias("Max"),
-            ]
+            _stat_expressions("drawdown", pl.sum("drawdown_dummy"))
         )
         drawdown = drawdown.with_columns(
             [
@@ -192,12 +202,7 @@ def compute_eda_per_type(
         )
         tmp = tmp.sort(["underlying_name", "feature"])
         tmp = tmp.group_by(["underlying_name", "feature"]).agg(
-            [
-                pl.len().alias("Total"),
-                pl.col("value").min().alias("Min"),
-                pl.col("value").mean().alias("Mean"),
-                pl.col("value").max().alias("Max"),
-            ]
+            _stat_expressions("value", pl.len())
         )
         eda_type_label = {"spot": "Underlying", "perpetuals": "Perps"}[eda_type]
         tmp = (
@@ -209,7 +214,7 @@ def compute_eda_per_type(
             tmp,
             index=["eda_type", "feature"],
             columns="underlying_name",
-            values=["Total", "Min", "Mean", "Max"],
+            values=EDA_STATS,
         ).swaplevel(axis=1, i=0, j=1)
     except (pl.exceptions.ColumnNotFoundError, pl.exceptions.ComputeError):
         pass
@@ -220,11 +225,111 @@ def compute_eda_per_type(
             drawdown_df,
             index=["eda_type", "feature"],
             columns="underlying_name",
-            values=["Total", "Min", "Mean", "Max"],
+            values=EDA_STATS,
         ).swaplevel(axis=1, i=0, j=1)
         return tmp, drawdown_df, eda_type
 
     return tmp
+
+
+def svix_summary(target_path: str, start_date: str, end_date: str, freq: str, underlyings=None,
+                 cache_dir: Optional[str] = None, n_jobs: int = 1) -> Optional[pd.DataFrame]:
+    """
+    Descriptive statistics of the crypto SVIX at 1 day, 1 week and 1 month, on bars of `freq`: the same series as the
+    network's SVIX nodes (DataProcessing.svix_series: at each bar, the equally weighted average of the SVIX of the
+    underlyings whose option chains are available), in percent. Rows svix_1d / svix_7d / svix_30d; columns EDA_STATS
+    (Total: bars with a value). None when there is no option chain.
+    """
+    date_range = pd.date_range(start=start_date, end=end_date, inclusive="left")
+    paths = [path for date in date_range
+             for path in Path(target_path).glob(f"*/*/options/{date.strftime(DATE_FORMAT)}")]
+    if not paths:
+        return None
+    svix = svix_series(paths, freq=freq, underlyings=underlyings, cache_dir=cache_dir, n_jobs=n_jobs)
+    if svix is None:
+        return None
+    svix = 100 * svix                                            # annualised volatility in percent
+    return pd.DataFrame({"Total": svix.notna().sum(), "Mean": svix.mean(), "Min": svix.min(),
+                         "P25": svix.quantile(0.25), "P50": svix.quantile(0.50), "P75": svix.quantile(0.75),
+                         "Max": svix.max()})[EDA_STATS]
+
+
+SVIX_TABLE_LABELS = {"svix_1d": "1d", "svix_7d": "1w", "svix_30d": "1m"}
+EDA_TABLE_CAPTION = ("Descriptive statistics of the underlying, options, and perpetual futures market variables "
+                     "computed at an hourly frequency. Perct. stands for percentile.")
+EDA_TABLE_LABEL = "tab:summary_eda_project4"
+
+
+def eda_to_latex(table: pd.DataFrame, options: Optional[pd.DataFrame] = None,
+                 caption: str = EDA_TABLE_CAPTION, label: str = EDA_TABLE_LABEL) -> str:
+    """
+    The summary table in LaTeX: one block per crypto pair (Underlying: RV; Perps: OI, Basis), then the crypto SVIX
+    once for the market (Options), then the aggregated drawdowns. Total is a count (observations; for the drawdowns,
+    hours in the crash state); Mean, Min, the 25th / 50th / 75th percentiles and Max have two decimals. The
+    \\multirow heights follow the rows present.
+    Preamble: booktabs, multirow, float, amsmath, adjustbox.
+    """
+    market_features = {"Underlying": ["RV"], "Perps": ["OI", "Basis"]}
+    count = lambda x: f"{x:,.0f}"
+    num = lambda x: f"{x:.2f}"
+    cells = lambda row: [count(row["Total"])] + [num(row[stat]) for stat in EDA_STATS[1:]]
+    n_columns = 3 + len(EDA_STATS)
+    latex = StringIO()
+    latex.write(r"\begin{table}[H]" + "\n")
+    latex.write(r"    \centering" + "\n")
+    latex.write(r"    \normalsize" + "\n")
+    latex.write(r"    \begin{adjustbox}{max width=\textwidth}" + "\n")   # shrinks only when wider than the text
+    latex.write(r"    \begin{tabular}{lll" + "r" * len(EDA_STATS) + "}\n")
+    latex.write(r"    \toprule" + "\n")
+    latex.write(r"        Crypto Pair & Market & Feature & "
+                + " & ".join(EDA_STAT_HEADERS[stat] for stat in EDA_STATS) + r" \\" + "\n")
+    latex.write(r"        \midrule" + "\n")
+    for market in MARKETS:
+        # the rows actually present for this pair, grouped by market type
+        blocks = []
+        for market_type, features in market_features.items():
+            rows = []
+            for feature in features:
+                try:
+                    row = table.loc[(market_type, feature), market]
+                except KeyError:
+                    continue
+                rows.append([feature] + cells(row))
+            if rows:
+                blocks.append((market_type, rows))
+        if not blocks:
+            continue
+        n_rows = sum(len(rows) for _, rows in blocks)
+        first_of_market = True
+        for block_idx, (market_type, rows) in enumerate(blocks):
+            for row_idx, values in enumerate(rows):
+                pair = rf"\multirow{{{n_rows}}}{{*}}{{{market}}}" if first_of_market else ""
+                kind = rf"\multirow{{{len(rows)}}}{{*}}{{{market_type}}}" if row_idx == 0 else ""
+                latex.write(f"{pair} & {kind} & " + " & ".join(values) + r" \\" + "\n")
+                first_of_market = False
+            if block_idx < len(blocks) - 1:
+                latex.write(rf"\cline{{2-{n_columns}}}" + "\n")
+        latex.write(r"\midrule" + "\n")
+    if options is not None and len(options):
+        rows = [(f, r) for f, r in options.iterrows() if f in SVIX_TABLE_LABELS]
+        for idx, (feature, row) in enumerate(rows):
+            kind = rf"\multirow{{{len(rows)}}}{{*}}{{Options}}" if idx == 0 else ""
+            name = rf"$\text{{Crypto SVIX}}_{{0\rightarrow {SVIX_TABLE_LABELS[feature]}}}$"
+            latex.write(f"& {kind} & {name} & " + " & ".join(cells(row)) + r" \\" + "\n")
+        latex.write(r"\midrule" + "\n")
+    try:
+        row = table.loc[("Aggregated", "Drawdowns"), MARKETS[0]]
+        latex.write("& Aggregated & Drawdowns & " + " & ".join(cells(row)) + r" \\" + "\n")
+    except KeyError:
+        pass
+    latex.write(r"\bottomrule" + "\n")
+    latex.write("\n")
+    latex.write(r"    \end{tabular}" + "\n")
+    latex.write(r"    \end{adjustbox}" + "\n")
+    latex.write(r"    \caption{" + caption + "}" + "\n")
+    latex.write(r"    \label{" + label + "}" + "\n")
+    latex.write(r"\end{table}" + "\n")
+    return latex.getvalue()
 
 
 def eda_table(
@@ -234,7 +339,15 @@ def eda_table(
     freq: str,
     crash_share: float,
     calibration_frac: float,
-) -> None:
+    svix_underlyings=None,
+    svix_cache_dir: Optional[str] = None,
+    cpu_count: int = 1,
+) -> str:
+    """
+    Descriptive statistics of every series of the network (spot RV, perpetuals OI change and basis per pair, the crypto
+    SVIX at three maturities when option chains exist) and of the aggregated drawdown, at bars of `freq`. Written as a
+    LaTeX table to tables/summary.tex. Returns its path.
+    """
     eda_types = ["spot", "perpetuals"]
     eda_tables = []
     with ThreadPoolExecutor(max_workers=3) as executor:
@@ -273,7 +386,7 @@ def eda_table(
     perps_idx = pd.MultiIndex.from_product([["Perps"], ["OI", "Basis"]])
     drawdown_idx = pd.MultiIndex.from_product([["Aggregated"], ["Drawdowns"]])
     columns_idx = pd.MultiIndex.from_product(
-        [MARKETS, ["Total", "Min", "Mean", "Max"]]
+        [MARKETS, EDA_STATS]
     )
 
     master_eda_table = pd.concat(
@@ -289,116 +402,15 @@ def eda_table(
     master_eda_table.index.names = ["", ""]
     master_eda_table.columns.names = ["", ""]
 
-    def eda_to_latex(table: pd.DataFrame) -> str:
-        markets = MARKETS
-        market_features = {
-            "Underlying": ["RV", "VoV"],
-            "Perps": ["OI", "Basis"],
-        }
-        underlying_block_height = (
-            table.index.get_level_values(0) == "Underlying"
-        ).sum()
-        perps_block_height = (table.index.get_level_values(0) == "Perps").sum()
-        market_block_height = underlying_block_height + perps_block_height
-
-        latex = StringIO()
-        latex.write(r"\begin{table}[H]" + "\n")
-        latex.write(r"\centering" + "\n")
-        latex.write(r"\normalsize" + "\n")
-        latex.write(r"\begin{tabular}{lllrrrr}" + "\n")
-        latex.write(r"\toprule" + "\n")
-        latex.write(
-            r"Crypto Pair & Market & Feature & Total & Min & Mean & Max \\" + "\n"
-        )
-        latex.write(r"\midrule" + "\n")
-
-        for market_idx, market in enumerate(markets):
-            # the rows actually present for this market, grouped by market type
-            blocks = []
-            for market_type, features in market_features.items():
-                rows = []
-                for feature in features:
-                    try:
-                        row = table.loc[(market_type, feature), market]
-                    except KeyError:
-                        continue
-                    rows.append((feature, f"{row['Total']:,.0f}", f"{row['Min']:.2f}", f"{row['Mean']:.2f}",
-                                 f"{row['Max']:.2f}"))
-                if rows:
-                    blocks.append((market_type, rows))
-            n_rows = sum(len(rows) for _, rows in blocks)
-            first_of_market = True
-            for block_idx, (market_type, rows) in enumerate(blocks):
-                for row_idx, values in enumerate(rows):
-                    pair = rf"\multirow{{{n_rows}}}{{*}}{{{market}}}" if first_of_market else ""
-                    kind = rf"\multirow{{{len(rows)}}}{{*}}{{{market_type}}}" if row_idx == 0 else ""
-                    latex.write(f"{pair} & {kind} & " + " & ".join(values) + r" \\" + "\n")
-                    first_of_market = False
-                if block_idx < len(blocks) - 1:
-                    latex.write(r"\cline{2-7}" + "\n")
-            latex.write(r"\midrule" + "\n")
-
-        def from_html_latex(feature_str: str) -> str:
-            match = re.search(
-                r"(?P<prefix>.*?SVIX)<sub>0<span>&#10230;</span>(?P<maturity>[^<]+)</sub>",
-                feature_str,
-            )
-            if match:
-                prefix = match.group("prefix").replace("Crypto SVIX", "cSVIX")
-                maturity = match.group("maturity")
-                return rf"$\text{{{prefix}}}_{{0\rightarrow {maturity}}}$"
-            return feature_str
-
-        aggregated_options_idx = table.index.get_level_values(0) == "Options"
-        if aggregated_options_idx.any():
-            rows = table.loc[aggregated_options_idx, "BTC/USDT"]
-            features = rows.index.get_level_values(1)
-            for idx, feature in enumerate(features):
-                row = rows.loc[rows.index.get_level_values(1) == feature, :].iloc[0]
-                if idx == 0:
-                    latex.write(
-                        rf"& \multirow{{6}}{{*}}{{Options}}"
-                        rf" & {from_html_latex(feature)}"
-                        rf" & {row['Total']:,.0f}"
-                        rf" & {row['Min']:.2f}"
-                        rf" & {row['Mean']:.2f}"
-                        rf" & {row['Max']:.2f} \\"
-                        "\n"
-                    )
-                else:
-                    latex.write(
-                        rf"& & {from_html_latex(feature)}"
-                        rf" & {row['Total']:,.2f}"
-                        rf" & {row['Min']:.2f}"
-                        rf" & {row['Mean']:.2f}"
-                        rf" & {row['Max']:.2f} \\"
-                        "\n"
-                    )
-            latex.write(r"\midrule" + "\n")
-
-        row = table.loc[("Aggregated", "Drawdowns"), "BTC/USDT"]
-        latex.write(
-            r"& Aggregated & Drawdowns"
-            rf" & {row['Total']:,.0f}"
-            rf" & {row['Min']:.2f}"
-            rf" & {row['Mean']:.2f}"
-            rf" & {row['Max']:.2f} \\"
-            "\n"
-        )
-        latex.write(r"\bottomrule" + "\n")
-        latex.write(r"\end{tabular}" + "\n")
-        latex.write(r"\end{table}" + "\n")
-        return latex.getvalue()
-
-    def export_latex_table_to_txt(
-        table: pd.DataFrame, output_path: Union[str, Path]
-    ) -> None:
-        latex_table = eda_to_latex(table)
-        path = Path(output_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(latex_table, encoding="utf-8")
-
-    export_latex_table_to_txt(master_eda_table, "tables/summary.txt")
+    options = svix_summary(target_path, start_date, end_date, freq, underlyings=svix_underlyings,
+                           cache_dir=svix_cache_dir, n_jobs=cpu_count)
+    latex_table = eda_to_latex(master_eda_table, options)
+    path = Path("tables") / "summary.tex"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(latex_table, encoding="utf-8")
+    print(f"[eda] summary table saved to tables/summary.tex"
+          + ("" if options is not None else " (no option chain found: no Options block)"))
+    return str(Path("tables") / "summary.tex")
 
 
 def plot_transfer_entropy_network(
@@ -513,7 +525,8 @@ def plot_transfer_entropy_network(
                 textfont=dict(size=3 * LABEL_AXIS_FONT_SIZE),
                 name=sym,
                 legendgroup=sym,
-                showlegend=show_legend,
+                # the legend names the assets; the option nodes are labelled on the figure (Crypto SVIX)
+                showlegend=show_legend and sym != MARKET_LABEL,
                 marker=dict(
                     size=NODE_SIZE,
                     line=dict(width=1, color="black"),
@@ -696,6 +709,9 @@ if __name__ == "__main__":
             args.freq,
             args.crash_share,
             args.calibration_frac,
+            svix_underlyings=args.svix_underlyings,
+            svix_cache_dir=args.svix_cache_dir,
+            cpu_count=args.cpu_count,
         )
     elif args.eda_type == "visuals":
         data_reader_obj = DataReader(
@@ -793,7 +809,9 @@ if __name__ == "__main__":
                 values="values",
             )
             # the SVIX nodes are rows of the pseudo-asset MARKET_NODE: drop the empty (asset, feature) pairs
-            network_table = network_table.dropna(axis=1, how="all").ffill().bfill()
+            # a fixed column order (the row order coming out of polars is not deterministic, and the shuffles of the
+            # noise floor follow the column order): the same data and seed give the same networks
+            network_table = network_table.dropna(axis=1, how="all").sort_index(axis=1).ffill().bfill()
 
             # --- Spectral Radius Visualisation ---
             # One value per calendar day: the largest eigenvalue of the correlation matrix of that day's bars.
@@ -983,11 +1001,15 @@ if __name__ == "__main__":
                 partial_corr = -precision / np.outer(diag_sqrt, diag_sqrt)
                 np.fill_diagonal(partial_corr, 0.0)
 
+                # heatmap labels: the option nodes are named by their feature only ("Crypto SVIX ..."), without the
+                # market prefix that groups them (and colours them) in the network panel
+                heatmap_labels = [lbl[len(MARKET_LABEL):].strip() if lbl.startswith(MARKET_LABEL) else lbl
+                                  for lbl in formatted_labels]
                 main_fig.add_trace(
                     go.Heatmap(
                         z=partial_corr,
-                        x=formatted_labels,
-                        y=formatted_labels,
+                        x=heatmap_labels,
+                        y=heatmap_labels,
                         colorscale="RdBu_r",
                         xgap=0.5,
                         ygap=0.5,
@@ -1020,7 +1042,7 @@ if __name__ == "__main__":
 
             main_fig.update_layout(
                 title=dict(
-                    text=f"Network Structure and Correlation Spectral Radius: {figure_title[uncertainty_type]}",
+                    text=f"<b>Network Structure and Correlation Spectral Radius</b>",
                     x=0.5,
                     xanchor="center",
                     y=0.985,
@@ -1041,7 +1063,7 @@ if __name__ == "__main__":
             )
 
             main_fig.write_image(
-                f"./figures/{uncertainty_type}_eda.pdf", format="pdf"
+                f"./figures/eda.pdf", format="pdf"
             )
     else:
         raise TypeError(
