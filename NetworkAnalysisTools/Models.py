@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import pickle
 import types
@@ -283,7 +285,7 @@ def graph_entropy(te_matrix: np.ndarray, top_k: Optional[int] = None, normalise:
     top_k: if given, only each node's `top_k` largest outgoing edges are kept (the rest are set
     to zero and the row is renormalised) before the entropy is taken, so H measures how evenly a
     node spreads its flow over its STRONGEST links rather than over every pair, most of which
-    carry only estimation noise. None keeps every edge (the previous behaviour).
+    carry only estimation noise. None keeps every edge.
 
     normalise: 'support' (default) divides a node's entropy by log d_i, as above. 'size' divides by
     log(n - 1), the entropy of flow spread evenly over EVERY other node. On a dense graph the two
@@ -321,6 +323,86 @@ def graph_entropy(te_matrix: np.ndarray, top_k: Optional[int] = None, normalise:
         denom = np.log(d_i) if normalise == 'support' else np.log(max(te.shape[1] - 1, 2))
         node_entropies[idx] = -np.sum(p_nonzero * np.log(p_nonzero)) / denom
     return float(node_entropies.mean())
+
+
+def lagged_dependence_graphs(values: np.ndarray, lag: int = 1, q: float = 0.05) -> Dict[str, np.ndarray]:
+    """
+    Two directed lagged-dependence graphs on one estimation window (rows = time, columns = series), the closer
+    network benchmarks of the transfer-entropy graph (same window, same lag, same multiple-testing control):
+
+        lagcorr  [i, j] = |corr(x_i,t-lag , x_j,t)|        kept when the Fisher-z test rejects zero correlation
+        granger  [i, j] = partial R^2 of x_i,t-lag in the regression of x_j,t on (1, x_j,t-lag, x_i,t-lag),
+                          kept when the F-test of its coefficient rejects (pairwise Granger causality, one lag)
+
+    In both graphs the n(n - 1) edges of the window are tested together with Benjamini-Hochberg at FDR q, as the
+    'fdr' edge test of the transfer-entropy graph. Edges that are not kept are 0; the diagonal is 0.
+    Columns with a missing value in the window must be removed by the caller.
+    """
+    from scipy import stats as _stats
+    x = np.asarray(values, dtype=float)
+    n_obs, n = x.shape
+    m = n_obs - lag
+    out = {'lagcorr': np.zeros((n, n)), 'granger': np.zeros((n, n))}
+    if n < 2 or m < 10:
+        return out
+    past, now = x[:-lag], x[lag:]
+    past_c, now_c = past - past.mean(axis=0), now - now.mean(axis=0)
+    sd_p, sd_n = past_c.std(axis=0), now_c.std(axis=0)
+    ok_p, ok_n = sd_p > 0, sd_n > 0
+    with np.errstate(invalid='ignore', divide='ignore'):
+        r = (past_c.T @ now_c) / m / np.outer(np.where(ok_p, sd_p, 1.0), np.where(ok_n, sd_n, 1.0))
+    r[~ok_p, :] = np.nan
+    r[:, ~ok_n] = np.nan
+    np.fill_diagonal(r, np.nan)
+    z = np.arctanh(np.clip(r, -0.999999, 0.999999)) * np.sqrt(max(m - 3, 1))
+    p_corr = 2 * _stats.norm.sf(np.abs(z))
+    keep = benjamini_hochberg(p_corr, q)
+    out['lagcorr'] = np.where(keep, np.abs(np.nan_to_num(r)), 0.0)
+    # pairwise Granger: residualise the target and the candidate cause on (1, own lag of the target)
+    p_gr, r2 = np.full((n, n), np.nan), np.zeros((n, n))
+    df_resid = m - 3
+    for j in range(n):
+        if not ok_n[j]:
+            continue
+        design = np.column_stack([np.ones(m), past[:, j]])
+        coef, *_ = np.linalg.lstsq(design, now[:, j], rcond=None)
+        e = now[:, j] - design @ coef
+        rss_r = float(e @ e)
+        if rss_r <= 0:
+            continue
+        coef_u, *_ = np.linalg.lstsq(design, past, rcond=None)
+        u = past - design @ coef_u                                  # every candidate cause at once (columns)
+        uu, ue = (u * u).sum(axis=0), u.T @ e
+        with np.errstate(invalid='ignore', divide='ignore'):
+            gain = np.where(uu > 1e-12, ue ** 2 / uu, 0.0)          # reduction of the residual sum of squares
+            rss_u = np.maximum(rss_r - gain, 1e-300)
+            F = gain / (rss_u / df_resid)
+        for i in range(n):
+            if i != j and uu[i] > 1e-12:
+                p_gr[i, j] = float(_stats.f.sf(F[i], 1, df_resid))
+                r2[i, j] = gain[i] / rss_r
+    keep = benjamini_hochberg(p_gr, q)
+    out['granger'] = np.where(keep, r2, 0.0)
+    return out
+
+
+def _align_series(series: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
+    """`series` (timestamp index) reindexed on `index`, after putting both in the same time zone."""
+    out = series.copy()
+    if index.tz is not None:
+        out.index = out.index.tz_localize(index.tz) if out.index.tz is None else out.index.tz_convert(index.tz)
+    elif out.index.tz is not None:
+        out.index = out.index.tz_convert('UTC').tz_localize(None)
+    out = out[~out.index.duplicated(keep='last')]
+    return out.reindex(index)
+
+
+def network_density(graph: np.ndarray) -> float:
+    """Share of the n(n - 1) possible directed edges with a positive weight."""
+    g = np.array(graph, dtype=float)
+    np.fill_diagonal(g, 0.0)
+    n = g.shape[0]
+    return float((g > 0).sum() / max(n * (n - 1), 1))
 
 
 def precrash_statistic(te_normal: np.ndarray, te_candidate: np.ndarray) -> float:
@@ -560,7 +642,7 @@ class TGNN(nn.Module):
           lookback row with G_t, so persistence is an extremely strong baseline; a direct
           decoder collapses to a near-uniform (maximum-entropy) forecast, which makes H(G_hat)
           -- and therefore T -- essentially constant.
-      'direct' -- previous behaviour: decode node states straight to a row-normalised graph.
+      'direct' -- decode node states straight to a row-normalised graph.
     """
     def __init__(self, n_nodes: int, node_feature_dim: int, gnn_hidden_dim: int = 32,
                  gnn_layers: int = 2, gru_hidden_dim: int = 64, dropout: float = 0.1,
@@ -919,6 +1001,8 @@ class NetworkModel:
         self._H_normal_ref_values: Optional[np.ndarray] = None
         self._embedding_centroid: Optional[np.ndarray] = None
         self._dataset_parts = None      # (key, TE / partial-correlation snapshots) reused across train() calls
+        # optional boolean Series on the label grid: an onset counts only from a CALM bar (see horizon_targets)
+        self.onset_calm: Optional[pd.Series] = None
 
     def _entropy(self, graph: np.ndarray) -> float:
         """Graph entropy under this model's definition (see `entropy_top_k` in train())."""
@@ -1004,7 +1088,7 @@ class NetworkModel:
         L + label_horizon_steps, i.e. one full input window plus the label horizon, so no
         val/test sample shares an input snapshot with the preceding block.
         graph_loss_type: 'kl' (default; KL(target || forecast) per row of the row-stochastic
-        TE graph) or 'mse' (previous behaviour).
+        TE graph) or 'mse'.
         graph_forecast_mode: 'residual' (default) or 'direct' -- see TGNN.
         glasso_cache_path: file in which the GLASSO fits (the slow step) are saved as soon as they
         finish and from which they are reloaded on the next run, provided the data are the same
@@ -1017,11 +1101,10 @@ class NetworkModel:
         nodes get near-identical embeddings).
         selection_metric: what picks the epoch that is kept and drives early stopping. 'graph'
         (default) = lowest validation graph-forecast loss, because the PreCrash statistic is built
-        on the forecast; 'auc' = highest validation AUC of the classification head (previous
-        behaviour).
+        on the forecast; 'auc' = highest validation AUC of the classification head.
         window_bars: number of rows of `network_table` each graph (correlations and transfer entropy)
-        is estimated on. None = L * intraday_period (the previous behaviour, which ties the estimation
-        window to the sequence length). Set it to estimate graphs on a SHORT window of FINE bars.
+        is estimated on. None = L * intraday_period (ties the estimation window to the sequence
+        length). Set it to estimate graphs on a SHORT window of FINE bars.
         graph_freq: spacing of the graphs (e.g. '1h') when `network_table` is on a finer grid (e.g.
         5-minute bars): one graph is built at every timestamp on that grid, from the `window_bars`
         fine bars strictly before it. `crash_labels` must then be on the graph grid, and a "step"
@@ -1465,6 +1548,9 @@ class NetworkModel:
         state rather than recognising an ongoing crash. Bars are counted along the label series,
         so market closures are skipped, not counted. Entries outside the label series are NaN /
         not eligible.
+        If `self.onset_calm` is set (a boolean Series observable at each bar, e.g. the scaled drawdown above
+        -c * kappa), a window is eligible only if that bar was also calm: the onset must start from a market
+        that is not already close to the crash threshold.
         """
         if self._crash_labels is None:
             raise RuntimeError("call train() first")
@@ -1479,7 +1565,15 @@ class NetworkModel:
             return out
 
         prev = flag_at(-1)
-        return {int(k): {'y': flag_at(int(k) - 1), 'eligible': (prev == 0) & np.isfinite(flag_at(int(k) - 1))}
+        calm = np.ones(len(pos), dtype=bool)
+        if self.onset_calm is not None:
+            flags = _align_series(self.onset_calm, self._crash_labels.index).fillna(False).to_numpy(dtype=bool)
+            at = pos - 1
+            ok = (pos >= 0) & (at >= 0) & (at < len(flags))
+            calm = np.zeros(len(pos), dtype=bool)
+            calm[ok] = flags[at[ok]]
+        return {int(k): {'y': flag_at(int(k) - 1),
+                         'eligible': (prev == 0) & calm & np.isfinite(flag_at(int(k) - 1))}
                 for k in horizons_steps}
 
     def realised_entropy(self, loader, which: str = 'last_input') -> np.ndarray:
@@ -1501,6 +1595,8 @@ class NetworkModel:
             te_average        average weight of a surviving edge
             te_concentration  Herfindahl index of the nodes' out-strengths, sum_i (s_i / sum_j s_j)^2:
                               1 when one node sends all the flow, 1 / n when every node sends the same
+            te_evenness       graph entropy with each node normalised by its own number of targets
+                              (normalise='support'): the evenness part of the statistic without the density part
         A graph with no surviving edge gets 0 for every statistic (no flow), so no window is dropped.
         which='last_input' -> the graph at t, as for the statistic on the observed graph.
         """
@@ -1508,7 +1604,7 @@ class NetworkModel:
             raise RuntimeError("call train() first")
         te_matrices = self._dataset_parts[1][0]
         offset = self.tgnn_dataset.L - 1 if which == 'last_input' else self.tgnn_dataset.L
-        out = {name: [] for name in ('te_density', 'te_total', 'te_average', 'te_concentration')}
+        out = {name: [] for name in ('te_density', 'te_total', 'te_average', 'te_concentration', 'te_evenness')}
         for i in _subset_indices(loader):
             te = np.array(te_matrices[i + offset], dtype=float)
             np.fill_diagonal(te, 0.0)
@@ -1520,6 +1616,48 @@ class NetworkModel:
             out['te_total'].append(total)
             out['te_average'].append(total / n_edges if n_edges else 0.0)
             out['te_concentration'].append(float(((strength / total) ** 2).sum()) if total > 0 else 0.0)
+            # the entropy of the same graph normalised by each node's OWN number of targets: how evenly a node
+            # spreads its flow over the edges it has, whatever their number (no edge: 0, as the other statistics)
+            even = graph_entropy(te, top_k=self.entropy_top_k, normalise='support') if n_edges else 0.0
+            out['te_evenness'].append(0.0 if not np.isfinite(even) else even)
+        return {name: np.asarray(v, dtype=float) for name, v in out.items()}
+
+    def lagged_network_statistics(self, loader, network_table: pd.DataFrame, which: str = 'last_input',
+                                  q: Optional[float] = None) -> Dict[str, np.ndarray]:
+        """
+        Density and entropy of the two directed lagged-dependence graphs of lagged_dependence_graphs (lagged
+        correlation and pairwise Granger causality), estimated on the SAME window as the transfer-entropy graph of
+        each sample (the `window_bars` rows of `network_table` strictly before its timestamp, same lag) and with
+        the same multiple-testing level (te_fdr_q). The entropy uses the same definition as the statistic
+        (graph_entropy with this model's normalisation); a graph with no edge gets density 0 and entropy 0.
+        Values are cached per timestamp, so the folds of a walk-forward run compute each window once.
+        Returns {'lagcorr_density', 'lagcorr_entropy', 'granger_density', 'granger_entropy'}.
+        """
+        settings = self.graph_settings or {}
+        window_bars = int(settings.get('window_bars') or 0)
+        if not window_bars:
+            raise RuntimeError("call train() first")
+        q = float(settings.get('te_fdr_q', 0.05) if q is None else q)
+        cache = self.__dict__.setdefault('_lagged_cache', {})
+        names = ('lagcorr_density', 'lagcorr_entropy', 'granger_density', 'granger_entropy')
+        out = {name: [] for name in names}
+        index = network_table.index
+        for ts in self.sample_timestamps(loader, which=which):
+            key = (ts, window_bars, q)
+            if key not in cache:
+                pos = index.searchsorted(ts, side='left')
+                window = network_table.iloc[max(0, pos - window_bars):pos]
+                window = window.loc[:, window.notna().all(axis=0)].to_numpy(dtype=float)
+                graphs = lagged_dependence_graphs(window, lag=1, q=q)
+                row = {}
+                for g_name in ('lagcorr', 'granger'):
+                    g = graphs[g_name]
+                    row[f'{g_name}_density'] = network_density(g)
+                    h = self._entropy(g) if (g > 0).any() else 0.0
+                    row[f'{g_name}_entropy'] = 0.0 if not np.isfinite(h) else float(h)
+                cache[key] = row
+            for name in names:
+                out[name].append(cache[key][name])
         return {name: np.asarray(v, dtype=float) for name, v in out.items()}
 
     # ------------------------------------------------------------------------------------
@@ -1603,10 +1741,9 @@ class NetworkModel:
 
         H_bar^N is the MEAN OF ENTROPIES of the model's own forecasts -- computed exactly like
         the candidate -- over held-out windows whose label is normal (C_{s+1} = 0; default: the
-        validation loader), so T has mean zero in the normal regime by construction. Previously G^N was the element-wise average of REALISED training
-        graphs and H was taken of that average. That compared a dense forecast against a
-        realised graph and, by concavity of entropy, took the entropy of an average rather than
-        the average entropy, biasing T. Validation windows are used (not training windows)
+        validation loader), so T has mean zero in the normal regime by construction. (The entropy
+        of an AVERAGE graph would be biased upwards by the concavity of entropy, so the average of
+        the entropies is used.) Validation windows are used (not training windows)
         because in-sample forecasts are unrealistically good.
 
         `network_table` is accepted for backward compatibility and ignored. The average
@@ -1743,7 +1880,7 @@ class NetworkModel:
 
     def fit_embedding_reference(self, reference_loader=None) -> np.ndarray:
         """Centroid of the sequence embedding h_n over NORMAL windows of `reference_loader`
-        (default: validation loader) -- used for the d(z_t, z_N) ablation row."""
+        (default: validation loader). Used only by the archived ablation ladder (legacy/AblationLadder.py)."""
         reference_loader = reference_loader or self.tgnn_val_loader
         self.tgnn_model.eval()
         embs, labels = [], []
