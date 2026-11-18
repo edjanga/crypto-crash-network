@@ -630,8 +630,8 @@ if __name__ == "__main__":
         "--non_crash_date",
         type=str,
         default=None,
-        help="Day (YYYY-MM-DD, inside the sample) shown as the normal example. Default: the calmest day at "
-             "least three days away from any crash.",
+        help="Day (YYYY-MM-DD, inside the sample) shown as the normal example. Default: a day drawn at random "
+             "(with --seed) among the days at least three days away from any crash.",
     )
     parser.add_argument(
         "--start_date", type=str, default="2025-01-01", help="Start date"
@@ -694,8 +694,9 @@ if __name__ == "__main__":
         "--seed",
         type=int,
         default=0,
-        help="Seed of the random shuffles behind the transfer-entropy noise floor. With the same seed and the "
-             "same data the figures are identical from one run to the next.",
+        help="Seed of the random shuffles behind the transfer-entropy noise floor and of the random draw of the "
+             "normal example day. With the same seed and the same data the figures are identical from one run to "
+             "the next.",
     )
     args = parser.parse_args()
     np.random.seed(args.seed)
@@ -751,12 +752,22 @@ if __name__ == "__main__":
             if crash_hours.max() <= 0:
                 raise ValueError("No crash in the sample: pass --crash_date, or use a longer sample.")
             args.crash_date = str(crash_hours.idxmax().date())
+        non_crash_note = "given on the command line"
         if args.non_crash_date is None:
+            # drawn at random (seed --seed) among the days with no crash hour within three days on either side; if
+            # there is none, among the days without a crash hour
             near_crash = (crash_hours > 0).astype(float).rolling(7, center=True, min_periods=1).max() > 0
-            calm = depth[~near_crash] if (~near_crash).any() else depth[crash_hours == 0]
+            far = bool((~near_crash).any())
+            calm = depth[~near_crash] if far else depth[crash_hours == 0]
+            calm = calm[calm.index.normalize() != pd.Timestamp(args.crash_date).normalize()]
             if calm.empty:
                 raise ValueError("No day without a crash in the sample: pass --non_crash_date.")
-            args.non_crash_date = str(calm.idxmin().date())
+            eligible = sorted(calm.index)
+            pick = eligible[int(np.random.default_rng(args.seed).integers(len(eligible)))]
+            args.non_crash_date = str(pd.Timestamp(pick).date())
+            non_crash_note = (f"drawn at random with seed {args.seed} from {len(eligible)} eligible days: "
+                              + ("no crash hour within three days" if far else
+                                 "days without a crash hour, as no day is three days away from a crash"))
         sample_days = pd.date_range(args.start_date, args.end_date, inclusive="left").normalize()
         for name, day in (("--crash_date", args.crash_date), ("--non_crash_date", args.non_crash_date)):
             if pd.Timestamp(day).normalize() not in sample_days:
@@ -764,7 +775,8 @@ if __name__ == "__main__":
                                  f"excluded), so there is nothing to draw for it.")
         for name, day in (("crash", args.crash_date), ("normal", args.non_crash_date)):
             hours = int(crash_hours.get(pd.Timestamp(day), 0))
-            print(f"[eda] {name} example day: {day} ({hours} hours in the crash state)")
+            print(f"[eda] {name} example day: {day} ({hours} hours in the crash state"
+                  + (f"; {non_crash_note})" if name == "normal" else ")"))
 
         figure_title = {"rv": "Realised Volatility"}
 
@@ -1042,7 +1054,7 @@ if __name__ == "__main__":
 
             main_fig.update_layout(
                 title=dict(
-                    text=f"<b>Network Structure and Correlation Spectral Radius</b>",
+                    text=f"Network Structure and Correlation Spectral Radius: {figure_title[uncertainty_type]}",
                     x=0.5,
                     xanchor="center",
                     y=0.985,
@@ -1063,7 +1075,7 @@ if __name__ == "__main__":
             )
 
             main_fig.write_image(
-                f"./figures/eda.pdf", format="pdf"
+                f"./figures/{uncertainty_type}_eda.pdf", format="pdf"
             )
     else:
         raise TypeError(

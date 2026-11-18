@@ -82,7 +82,12 @@ def training_glasso(timestamp: pd.Timestamp, emp_corr: pd.DataFrame):
         print(f"WARNING: refit at best alpha={study.best_params['alpha']:.4f} failed to converge to an SPD "
               f"result for {timestamp_str} -- skipping this window.")
         return timestamp, None
-    partial_corr = -precision / np.sqrt(np.outer(np.diag(precision), np.diag(precision)))
+    diag = np.diag(precision)
+    if not (np.isfinite(precision).all() and (diag > 0).all()):
+        print(f"WARNING: the GLASSO precision matrix for {timestamp_str} has a non-positive or non-finite diagonal "
+              f"(fit at alpha={study.best_params['alpha']:.4f} did not converge) -- skipping this window.")
+        return timestamp, None
+    partial_corr = -precision / np.sqrt(np.outer(diag, diag))
     np.fill_diagonal(partial_corr, 0.0)
     study.set_user_attr('partial_corr', partial_corr.tolist())
     study.set_user_attr('node_ids', node_ids)
@@ -494,7 +499,7 @@ def mc_dropout_predict(model: nn.Module, loader, device, n_samples: int = 30):
 
 
 def reconstruct_candidate_graph(node_states: np.ndarray, node_mask: np.ndarray,
-                                te_decoder: Optional[DirectedTEDecoder] = None) -> np.ndarray:
+                                te_decoder: Optional['DirectedTEDecoder'] = None) -> np.ndarray:
     """Compatibility helper for a trained DirectedTEDecoder; prefer TGNN.forecast_graph()."""
     if te_decoder is None:
         raise RuntimeError("A trained DirectedTEDecoder is required.")
@@ -890,6 +895,9 @@ def evaluate(model: nn.Module, loader, device, threshold: Optional[float] = None
             all_targets.append(targets.numpy())
     y_prob = np.concatenate(all_probs)
     y_true = np.concatenate(all_targets)
+    if not np.isfinite(y_prob).all():
+        raise FloatingPointError(f"the TGNN predicted NaN for {int((~np.isfinite(y_prob)).sum())} of {len(y_prob)} "
+                                 f"windows: its inputs or weights are not finite.")
     if sample_weight is not None:
         assert len(sample_weight) == len(y_true), \
             f"sample_weight length {len(sample_weight)} != loader length {len(y_true)}"
@@ -1218,6 +1226,7 @@ class NetworkModel:
 
         te_matrices, pc_matrices, alive_node_ids, aligned_labels, used_timestamps = [], [], [], [], []
         skipped_no_te, skipped_too_few_nodes, skipped_no_label = 0, 0, 0
+        skipped_bad_glasso, te_nonfinite = 0, 0
         first_te_error: Optional[Exception] = None
         parts_key = (int(L), int(window_bars), int(te_surrogates), te_edge_filter, float(te_fdr_q), te_pvalue_method,
                      int(label_horizon_steps), int(te_lag), len(fitted_ts),
@@ -1270,7 +1279,7 @@ class NetworkModel:
         for timestamp, pos in ([] if reuse_parts else zip(fitted_ts, label_pos)):
             study = self._fitted_windows[timestamp]
             pc_node_ids = study.user_attrs['node_ids']
-            pc_matrix = np.array(study.user_attrs['partial_corr'])
+            pc_matrix = np.array(study.user_attrs['partial_corr'], dtype=float)
             # Label attached to this snapshot = crash flag stamped at its own timestamp, shifted
             # (label_horizon_steps - 1) bars ahead. A window's label is that of its TARGET
             # snapshot (i + L), i.e. label_horizon_steps bars after its last input.
@@ -1300,6 +1309,15 @@ class NetworkModel:
             if len(common_ids) < 2:
                 skipped_too_few_nodes += 1
                 continue
+            if not np.isfinite(pc_matrix).all():
+                # a GLASSO fit that did not converge (non-positive precision diagonal); fits cached by an earlier
+                # version were not screened, so this is checked here as well
+                skipped_bad_glasso += 1
+                continue
+            if not np.isfinite(te_matrix_full).all():
+                te_nonfinite += 1                        # an undefined transfer entropy is no evidence of an edge
+                te_matrix_full = np.nan_to_num(np.asarray(te_matrix_full, dtype=float), nan=0.0, posinf=0.0,
+                                               neginf=0.0)
             pc_idx = [pc_node_ids.index(nid) for nid in common_ids]
             te_idx = [te_node_ids.index(nid) for nid in common_ids]
             te_matrices.append(te_matrix_full[np.ix_(te_idx, te_idx)])
@@ -1319,7 +1337,12 @@ class NetworkModel:
             print(f"[NetworkModel.train] built {len(used_timestamps)} usable timesteps "
                   f"(skipped: {skipped_no_te} no TE data, {skipped_too_few_nodes} <2 "
                   f"common alive nodes, {skipped_no_label} no label {label_horizon_steps} "
-                  f"step(s) ahead).")
+                  f"step(s) ahead, {skipped_bad_glasso} GLASSO fits with non-finite partial correlations)."
+                  + (f" {te_nonfinite} transfer-entropy graphs had undefined entries, set to 0 (no edge)."
+                     if te_nonfinite else ""))
+        if skipped_bad_glasso > 0.1 * max(len(used_timestamps) + skipped_bad_glasso, 1):
+            print(f"[NetworkModel.train] WARNING: {skipped_bad_glasso} GLASSO fits were unusable -- more than 10% of "
+                  f"the timesteps. Check the series in the network (e.g. near-duplicate nodes).")
             if first_te_error is not None:
                 print(f"[NetworkModel.train] first TE failure: {type(first_te_error).__name__}: {first_te_error}")
         if len(used_timestamps) <= L:
@@ -1367,6 +1390,14 @@ class NetworkModel:
             for snap in dataset.snapshots:
                 snap.node_features = (snap.node_features - f_mean) / f_std * snap.node_mask.unsqueeze(-1)
             self._feature_scale = (f_mean, f_std)
+        bad = [(name, i) for i, snap in enumerate(dataset.snapshots)
+               for name, value in (('node features', snap.node_features), ('adjacency', snap.adjacency),
+                                   ('TE graph', snap.te_graph)) if not torch.isfinite(value).all()]
+        if bad:
+            name, i = bad[0]
+            raise ValueError(f"{len(bad)} non-finite TGNN inputs, the first in the {name} of the snapshot at "
+                             f"{used_timestamps[i]}: the network would predict NaN. Delete the GLASSO / TE caches "
+                             f"and rerun, or check the series of that window.")
             if verbose:
                 print(f"[NetworkModel.train] node features standardised with training mean={f_mean:.4f}, "
                       f"std={f_std:.4f}")
@@ -1446,6 +1477,9 @@ class NetworkModel:
                 cls_loss = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=pos_weight)
                 graph_loss = graph_loss_fn(graph_forecast, target_graph, masks)
                 loss = cls_loss + current_graph_weight * graph_loss
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"TGNN training diverged at epoch {epoch}: classification loss "
+                                             f"{cls_loss.item()}, graph loss {graph_loss.item()} (inputs are finite).")
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
