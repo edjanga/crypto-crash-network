@@ -1805,6 +1805,12 @@ def robustness_variants(args, variants=None) -> list:
     variants = list(variants or ROBUSTNESS_VARIANTS)
     if getattr(args, 'crash_index_weights', None) and getattr(args, 'crash_index', 'equal') != 'weighted':
         variants.append(('crash index weighted', {'crash_index': 'weighted'}))
+    wanted = getattr(args, 'robustness_variants', None)
+    if wanted:
+        # keep the baseline and every variant whose name contains one of the requested strings (case-insensitive)
+        keys = [w.lower() for w in wanted]
+        variants = [(n, o) for n, o in variants if n == 'baseline' or any(k in n.lower() for k in keys)]
+        print(f"[robustness] running {len(variants)} variants: " + "; ".join(n for n, _ in variants))
     return variants
 
 
@@ -2417,6 +2423,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--robustness', action='store_true',
                         help='Rerun the walk-forward evaluation with one design choice changed at a time (window, '
                              'noise floor, benchmark length, crash share) and write robustness/robustness_report.md.')
+    parser.add_argument('--robustness_variants', type=str, nargs='+', default=None,
+                        help='--robustness: run only the baseline and the variants whose name contains one of these '
+                             'strings (case-insensitive), e.g. "crash index" "crash hold" "shuffles" "edge test". '
+                             'Default: every variant.')
     parser.add_argument('--crash_sensitivity', action='store_true',
                         help='Rerun the walk-forward evaluation for every crash share in --crash_shares and write '
                              'crash_share_sensitivity/ (report, results and crash_share_sensitivity.pdf).')
