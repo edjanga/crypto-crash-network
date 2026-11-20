@@ -917,6 +917,16 @@ if __name__ == "__main__":
         help="Shuffles of transfer entropy noise floor (0 = raw TE).",
     )
     parser.add_argument(
+        "--te_edge_filter", type=str, default="quantile", choices=["quantile", "fdr", "bonferroni"],
+        help="Edge test of the network panels, as in main.py: 'quantile' keeps an edge when its TE exceeds the 95%% "
+             "quantile of its own shuffles; 'fdr' controls the false-discovery rate across the edges of each graph "
+             "(Benjamini-Hochberg, the test of the reported graphs); 'bonferroni' the family-wise error rate. "
+             "'fdr' and 'bonferroni' need many shuffles (e.g. --te_surrogates 1000).",
+    )
+    parser.add_argument("--te_fdr_q", type=float, default=0.05, help="Level of the fdr / bonferroni edge test.")
+    parser.add_argument("--te_pvalue_method", type=str, default="empirical", choices=["empirical", "normal"],
+                        help="Surrogate p-values of the edge test, as in main.py.")
+    parser.add_argument(
         "--crash_share",
         type=float,
         default=0.1,
@@ -1208,10 +1218,15 @@ if __name__ == "__main__":
                     lag=args.te_lags,
                     n_surrogates=args.te_surrogates,
                     seed=args.seed,             # the shuffles of the noise floor: same seed, same network
+                    edge_filter=args.te_edge_filter,
+                    fdr_q=args.te_fdr_q,
+                    pvalue_method=args.te_pvalue_method,
                 )
-
+                edge_test = (f"{args.te_edge_filter} edge test" + ("" if args.te_edge_filter == "quantile"
+                                                                   else f" at {args.te_fdr_q:g}")
+                             + f", {args.te_surrogates} shuffles")
                 print(f"[eda] {uncertainty_type}, {date}: {int((te_table.to_numpy() > 0).sum())} edges above the noise "
-                      f"floor, total weight {float(te_table.to_numpy().sum()):.6f} (seed {args.seed})")
+                      f"floor, total weight {float(te_table.to_numpy().sum()):.6f} ({edge_test}; seed {args.seed})")
                 if not (te_table.to_numpy() > 0).any():
                     print(f"[eda] WARNING: no transfer-entropy edge on {date} ({len(tmp_network)} bars).")
                 # transfer_entropy_matrix names each series "<asset>_<feature>" (e.g. "BTCUSDT_rv")

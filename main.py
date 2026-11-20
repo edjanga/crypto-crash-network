@@ -18,7 +18,7 @@ from NetworkAnalysisTools.IncrementalPredictiveValue import compute_spectral_rad
     print_incremental_summary, plot_incremental_value
 from NetworkAnalysisTools.EconomicValue import run_economic_value
 from data_centre.DataProcessing import DataReader
-from NetworkAnalysisTools.LatexTables import export_latex, sensitivity_to_latex
+from NetworkAnalysisTools.LatexTables import export_latex, sensitivity_to_latex, size_table_to_latex
 from NetworkAnalysisTools.DisplayNames import display, display_increment, T_HTML, RHO_HTML, T_TEXT, RHO_TEXT
 from NetworkAnalysisTools.SimulationStudy import run_simulation_study, write_simulation_report, plot_simulation, \
     save_results as save_simulation_results, null_edge_rates, write_null_edge_report
@@ -1492,6 +1492,13 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
     results_path = os.path.join(figures_dir, 'walk_forward_results.json')
     with open(results_path, 'w') as fh:
         json.dump(summary, fh, indent=1)
+    # the size table of the manuscript (rates with their intervals underneath, p-value form, false-alarm runs)
+    size_tex = os.path.join(figures_dir, 'walk_forward_size_table.tex')
+    with open(size_tex, 'w') as fh:
+        fh.write(size_table_to_latex(pooled['size'], pooled.get('calibration'), pooled.get('false_alarms'),
+                                     steps_per_day=steps_per_day, block_len=settings['block_len'],
+                                     n_boot=first.get('n_block_boot')))
+    print(f"[run_walk_forward] saved the size table to {size_tex}")
     print(f"[run_walk_forward] saved pooled results to {results_path}")
     figure_paths = []
     if pooled_plots:
