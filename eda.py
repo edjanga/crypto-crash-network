@@ -14,7 +14,7 @@ import polars as pl
 import torch
 from config import DATE_FORMAT, FEATURE_NAME_MAPPING, HEIGHT, LABEL_AXIS_FONT_SIZE, SYMBOLS, TITLE_FONT_SIZE, WIDTH
 from data_centre.DataProcessing import DataReader, _kept_assets, add_drawdown_dummy, MARKET_NODE, svix_series, \
-    _standardise_timestamp
+    _standardise_timestamp, _svix_for_file, _svix_variance_for_slice, SVIX_COLUMNS, EXCLUDED_ASSETS
 MARKET_LABEL = "Crypto options"
 from NetworkAnalysisTools.Models import transfer_entropy_matrix
 MARKETS = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"]
@@ -45,7 +45,13 @@ def compute_eda_per_type(
     freq: str,
     crash_share: float,
     calibration_frac: float,
+    info: Optional[dict] = None,
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame, str]]:
+    """
+    Descriptive statistics (EDA_STATS) of the series of one data type ('spot' or 'perpetuals') on bars of `freq`.
+    `info`, when given, receives the first and last bar with data ('coverage': (first, last)) and, for 'spot', the
+    number of bars of the aggregated index in the crash state ('crash_hours').
+    """
     annualised_scaling_factor = pd.to_timedelta("360D") // pd.to_timedelta(freq)
     date_range = pd.date_range(start=start_date, end=end_date, inclusive="left")
     columns_mapping = {"rv": "RV"}
@@ -101,13 +107,15 @@ def compute_eda_per_type(
             crash_share=crash_share,
             calibration_frac=calibration_frac,
         )
+        if info is not None:
+            info["crash_hours"] = int(drawdown["drawdown_dummy"].fill_null(0).sum())
         drawdown = drawdown.lazy().select(
             ["timestamp", "drawdown", "drawdown_dummy"]
         )
         drawdown = drawdown.with_columns(pl.lit("").alias("underlying_name"))
         drawdown = drawdown.sort("underlying_name")
         drawdown = drawdown.group_by("underlying_name").agg(
-            _stat_expressions("drawdown", pl.sum("drawdown_dummy"))
+            _stat_expressions("drawdown", pl.col("drawdown").is_not_null().sum())
         )
         drawdown = drawdown.with_columns(
             [
@@ -191,6 +199,13 @@ def compute_eda_per_type(
         tmp = tmp.select(["underlying_name", "timestamp", "oi_change", "perp_basis"])
         columns_mapping.update({"oi_change": "OI"})
 
+    if info is not None and tmp is not None:
+        value_columns = [c for c in tmp.collect_schema().names() if c not in ("underlying_name", "timestamp")]
+        span = (tmp.filter(pl.any_horizontal([pl.col(c).is_not_null() for c in value_columns]))
+                .select(pl.col("timestamp").min().alias("first"), pl.col("timestamp").max().alias("last"))
+                .collect())
+        if span.height and span["first"][0] is not None:
+            info["coverage"] = (pd.Timestamp(span["first"][0]), pd.Timestamp(span["last"][0]))
     try:
         present = tmp.collect_schema().names()
         tmp = tmp.rename({k: v for k, v in columns_mapping.items() if k in present})
@@ -233,12 +248,13 @@ def compute_eda_per_type(
 
 
 def svix_summary(target_path: str, start_date: str, end_date: str, freq: str, underlyings=None,
-                 cache_dir: Optional[str] = None, n_jobs: int = 1) -> Optional[pd.DataFrame]:
+                 cache_dir: Optional[str] = None, n_jobs: int = 1, info: Optional[dict] = None) -> Optional[pd.DataFrame]:
     """
     Descriptive statistics of the crypto SVIX at 1 day, 1 week and 1 month, on bars of `freq`: the same series as the
     network's SVIX nodes (DataProcessing.svix_series: at each bar, the equally weighted average of the SVIX of the
     underlyings whose option chains are available), in percent. Rows svix_1d / svix_7d / svix_30d; columns EDA_STATS
-    (Total: bars with a value). None when there is no option chain.
+    (Total: bars with a value). None when there is no option chain. `info`, when given, receives the first and last
+    bar with a value ('coverage').
     """
     date_range = pd.date_range(start=start_date, end=end_date, inclusive="left")
     paths = [path for date in date_range
@@ -249,14 +265,55 @@ def svix_summary(target_path: str, start_date: str, end_date: str, freq: str, un
     if svix is None:
         return None
     svix = 100 * svix                                            # annualised volatility in percent
+    if info is not None:
+        valid = svix.dropna(how="all")
+        if len(valid):
+            info["coverage"] = (pd.Timestamp(valid.index[0]), pd.Timestamp(valid.index[-1]))
     return pd.DataFrame({"Total": svix.notna().sum(), "Mean": svix.mean(), "Min": svix.min(),
                          "P25": svix.quantile(0.25), "P50": svix.quantile(0.50), "P75": svix.quantile(0.75),
                          "Max": svix.max()})[EDA_STATS]
 
 
 SVIX_TABLE_LABELS = {"svix_1d": "1d", "svix_7d": "1w", "svix_30d": "1m"}
+# (market type, feature) -> (factor applied to Mean, Min, percentiles and Max; label in the Feature column). The
+# factors are linear, so the percentiles of the scaled series are the scaled percentiles. Total is never scaled.
+EDA_UNITS = {("Underlying", "RV"): (1.0, "RV (annualised)"),
+             ("Perps", "OI"): (100.0, r"OI (\%)"),
+             ("Perps", "Basis"): (1e4, "Basis (bp)"),
+             ("Aggregated", "Drawdowns"): (100.0, r"Drawdown (\%)")}
 EDA_TABLE_CAPTION = ("Descriptive statistics of the underlying, options, and perpetual futures market variables "
                      "computed at an hourly frequency. Perct. stands for percentile.")
+
+
+def _caption_date(ts) -> str:
+    return pd.Timestamp(ts).strftime("%d %B %Y").lstrip("0")
+
+
+def eda_caption(freq: str = "1h", coverage: Optional[dict] = None, crash_hours: Optional[int] = None) -> str:
+    """
+    Caption of the summary table: what is measured and in which unit, the period covered by each data type (from
+    `coverage`: {'spot' | 'perpetuals' | 'options': (first, last)}), and the number of bars in the crash state.
+    """
+    hourly = pd.to_timedelta(freq) == pd.to_timedelta("1h")
+    parts = ["Descriptive statistics of the underlying, options, and perpetual futures market variables computed "
+             + ("at an hourly frequency." if hourly else f"on bars of {freq}."),
+             "RV is the annualised realised variance of spot returns, computed from 1-minute log returns;",
+             "OI is the log change in perpetual futures open interest over the bar, in percent;",
+             "Basis is the relative difference between the underlying and perpetual futures prices, in basis points;",
+             "Crypto SVIX is the option-implied volatility, annualised, in percent;",
+             "Drawdown is the drawdown of the equally weighted index from its maximum over the preceding 24 hours, "
+             "in percent.",
+             "Total is the number of " + ("hourly " if hourly else "") + "observations."]
+    names = {"spot": "spot series", "perpetuals": "perpetual futures series", "options": "option-implied series"}
+    spans = [f"{names[k]} from {_caption_date(v[0])} to {_caption_date(v[1])}"
+             for k, v in (coverage or {}).items() if k in names and v]
+    if spans:
+        parts.append("The sample covers the " + ("; the ".join(spans)) + ".")
+    if crash_hours is not None:
+        parts.append(f"The market index is in the crash state for {crash_hours:,} "
+                     + ("hours." if hourly else "bars."))
+    parts.append("Perct. stands for percentile.")
+    return " ".join(parts)
 EDA_TABLE_LABEL = "tab:summary_eda_project4"
 
 
@@ -264,15 +321,17 @@ def eda_to_latex(table: pd.DataFrame, options: Optional[pd.DataFrame] = None,
                  caption: str = EDA_TABLE_CAPTION, label: str = EDA_TABLE_LABEL) -> str:
     """
     The summary table in LaTeX: one block per crypto pair (Underlying: RV; Perps: OI, Basis), then the crypto SVIX
-    once for the market (Options), then the aggregated drawdowns. Total is a count (observations; for the drawdowns,
-    hours in the crash state); Mean, Min, the 25th / 50th / 75th percentiles and Max have two decimals. The
+    once for the market (Options), then the aggregated drawdowns. Total is the number of observations; Mean, Min,
+    the 25th / 50th / 75th percentiles and Max have two decimals, in the units of EDA_UNITS (OI in percent, basis in
+    basis points, drawdown in percent; RV and SVIX as computed). The
     \\multirow heights follow the rows present.
     Preamble: booktabs, multirow, float, amsmath, adjustbox.
     """
     market_features = {"Underlying": ["RV"], "Perps": ["OI", "Basis"]}
     count = lambda x: f"{x:,.0f}"
     num = lambda x: f"{x:.2f}"
-    cells = lambda row: [count(row["Total"])] + [num(row[stat]) for stat in EDA_STATS[1:]]
+    cells = lambda row, factor=1.0: [count(row["Total"])] + [num(factor * row[stat]) for stat in EDA_STATS[1:]]
+    unit = lambda market_type, feature: EDA_UNITS.get((market_type, feature), (1.0, feature))
     n_columns = 3 + len(EDA_STATS)
     latex = StringIO()
     latex.write(r"\begin{table}[H]" + "\n")
@@ -294,7 +353,8 @@ def eda_to_latex(table: pd.DataFrame, options: Optional[pd.DataFrame] = None,
                     row = table.loc[(market_type, feature), market]
                 except KeyError:
                     continue
-                rows.append([feature] + cells(row))
+                factor, name = unit(market_type, feature)
+                rows.append([name] + cells(row, factor))
             if rows:
                 blocks.append((market_type, rows))
         if not blocks:
@@ -319,7 +379,8 @@ def eda_to_latex(table: pd.DataFrame, options: Optional[pd.DataFrame] = None,
         latex.write(r"\midrule" + "\n")
     try:
         row = table.loc[("Aggregated", "Drawdowns"), MARKETS[0]]
-        latex.write("& Aggregated & Drawdowns & " + " & ".join(cells(row)) + r" \\" + "\n")
+        factor, name = unit("Aggregated", "Drawdowns")
+        latex.write(f"& Aggregated & {name} & " + " & ".join(cells(row, factor)) + r" \\" + "\n")
     except KeyError:
         pass
     latex.write(r"\bottomrule" + "\n")
@@ -350,6 +411,7 @@ def eda_table(
     """
     eda_types = ["spot", "perpetuals"]
     eda_tables = []
+    infos = {data_type: {} for data_type in eda_types}
     with ThreadPoolExecutor(max_workers=3) as executor:
         results = executor.map(
             lambda data_type: compute_eda_per_type(
@@ -360,6 +422,7 @@ def eda_table(
                 freq,
                 crash_share,
                 calibration_frac,
+                info=infos[data_type],
             ),
             eda_types,
         )
@@ -402,15 +465,204 @@ def eda_table(
     master_eda_table.index.names = ["", ""]
     master_eda_table.columns.names = ["", ""]
 
+    options_info = {}
     options = svix_summary(target_path, start_date, end_date, freq, underlyings=svix_underlyings,
-                           cache_dir=svix_cache_dir, n_jobs=cpu_count)
-    latex_table = eda_to_latex(master_eda_table, options)
+                           cache_dir=svix_cache_dir, n_jobs=cpu_count, info=options_info)
+    coverage = {k: v["coverage"] for k, v in {**infos, "options": options_info}.items() if v.get("coverage")}
+    for kind, (first, last) in coverage.items():
+        print(f"[eda] {kind}: data from {first} to {last}")
+    caption = eda_caption(freq, coverage, infos["spot"].get("crash_hours"))
+    latex_table = eda_to_latex(master_eda_table, options, caption=caption)
     path = Path("tables") / "summary.tex"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(latex_table, encoding="utf-8")
     print(f"[eda] summary table saved to tables/summary.tex"
           + ("" if options is not None else " (no option chain found: no Options block)"))
     return str(Path("tables") / "summary.tex")
+
+
+# ======================================================================================================================
+# SVIX diagnostics: where do the extreme values of the option-implied nodes come from?
+# ======================================================================================================================
+
+def _option_paths(target_path: str, start_date: str, end_date: str, underlyings=None) -> list:
+    """Daily option-chain files <target>/<asset>/<year>/options/<date> in the sample, as svix_series selects them."""
+    date_range = pd.date_range(start=start_date, end=end_date, inclusive="left")
+    paths = [path for date in date_range
+             for path in Path(target_path).glob(f"*/*/options/{date.strftime(DATE_FORMAT)}")]
+    excluded = tuple(t.upper() for t in EXCLUDED_ASSETS)
+    paths = [p for p in paths if not any(t in Path(p).parts[-4].upper() for t in excluded)]
+    if underlyings:
+        tickers = [str(u).upper() for u in underlyings]
+        paths = [p for p in paths if any(t in Path(p).parts[-4].upper() for t in tickers)]
+    return sorted(paths)
+
+
+def _chain_snapshot(path, ts: pd.Timestamp, freq: str) -> pd.DataFrame:
+    """The option chain of one file at bar `ts`: last quote of each contract up to the bar, carried forward within
+    the day (as compute_svix), with bid and ask kept and the time each quote was recorded (`quote_time`)."""
+    import pyarrow.parquet as pq
+    available = set(pq.read_schema(str(path)).names)
+    cols = [c for c in ("symbol", "timestamp", "type", "strike_price", "expiration", "underlying_price", "bid_price",
+                        "ask_price", "mid_price") if c in available]
+    df = pd.read_parquet(str(path), columns=cols)
+    if "mid_price" not in df.columns:
+        df["mid_price"] = (df["bid_price"] + df["ask_price"]) / 2
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df["expiration"] = pd.to_datetime(df["expiration"], utc=True)
+    df["quote_time"] = df["timestamp"]                 # when each quote was recorded, carried along with it
+    df = df.set_index("timestamp").sort_index()
+    out = df.groupby("symbol", group_keys=True).resample(pd.to_timedelta(freq)).last()
+    if "symbol" in out.columns:
+        out = out.drop(columns="symbol")
+    out = out.groupby(level="symbol").ffill().reset_index()
+    ts = pd.Timestamp(ts)
+    ts = ts.tz_localize("UTC") if ts.tz is None else ts.tz_convert("UTC")
+    snap = out[out["timestamp"] == ts].dropna(subset=["mid_price", "underlying_price", "strike_price", "expiration"])
+    # the bar labelled ts holds the last quote up to its END (ts + freq): the age is measured from there
+    return snap.assign(quote_age_h=(ts + pd.to_timedelta(freq) - snap["quote_time"]).dt.total_seconds() / 3600)
+
+
+def _atm_vol_pct(chain: pd.DataFrame, forward: float, tenor_days: float) -> float:
+    """Approximate at-the-money implied volatility, in percent (Brenner and Subrahmanyam, 1988:
+    price ~ 0.4 F sigma sqrt(T)), from the mean mid price at the strike closest to the forward. It is tens of percent
+    when prices are in USD, as the SVIX formula assumes, and a tiny fraction of a percent when they are in coin."""
+    if chain.empty or tenor_days <= 0 or not np.isfinite(forward) or forward <= 0:
+        return float("nan")
+    strike = chain["strike_price"].iloc[(chain["strike_price"] - forward).abs().argmin()]
+    price = chain.loc[chain["strike_price"] == strike, "mid_price"].mean()
+    return 100 * float(price / (0.3989 * forward * np.sqrt(tenor_days / 360.0)))
+
+
+def _expiry_details(snap: pd.DataFrame, ts: pd.Timestamp, max_days: float = 40.0) -> list:
+    """Per expiry of a snapshot (up to `max_days`): the inputs of the SVIX variance and the quote checks."""
+    rows = []
+    if snap.empty:
+        return rows
+    forward = float(snap["underlying_price"].mean())
+    for expiry, chain in snap.groupby("expiration"):
+        tenor = (pd.Timestamp(expiry) - pd.Timestamp(ts)).total_seconds() / 86400.0
+        if tenor <= 0 or tenor > max_days:
+            continue
+        otm = chain[((chain["type"] == "put") & (chain["strike_price"] <= forward)) |
+                    ((chain["type"] == "call") & (chain["strike_price"] >= forward))]
+        var = _svix_variance_for_slice(chain, forward, tenor / 360.0, 0.0)
+        bound = np.where(otm["type"] == "call", forward, otm["strike_price"])
+        bid = otm["bid_price"] if "bid_price" in otm else pd.Series(np.nan, index=otm.index)
+        ask = otm["ask_price"] if "ask_price" in otm else pd.Series(np.nan, index=otm.index)
+        rows.append({
+            "expiry": str(pd.Timestamp(expiry)), "tenor_days": tenor, "otm_strikes": int(otm["strike_price"].nunique()),
+            "svix_expiry_pct": 100 * float(np.sqrt(var)) if var is not None and var > 0 else float("nan"),
+            "atm_vol_pct": _atm_vol_pct(chain, forward, tenor),
+            "zero_bid": int((bid.fillna(0) <= 0).sum()), "crossed": int((ask < bid).sum()),
+            "above_bound": int((otm["mid_price"].to_numpy() > bound).sum()), "otm_quotes": int(len(otm)),
+            # age of the quotes at the bar: compute_svix carries a contract's last quote forward for the rest of the
+            # day, so a large age means the price was set when the underlying was elsewhere
+            "median_age_h": float(otm["quote_age_h"].median()) if "quote_age_h" in otm and len(otm) else float("nan"),
+            "max_age_h": float(otm["quote_age_h"].max()) if "quote_age_h" in otm and len(otm) else float("nan")})
+    return rows
+
+
+def svix_diagnostics(target_path: str, start_date: str, end_date: str, freq: str = "1h", underlyings=None,
+                     cache_dir: Optional[str] = None, n_jobs: int = 1, threshold: float = 300.0, n_worst: int = 20,
+                     n_unit_files: int = 10, out_path: str = "tables/svix_diagnostics.md") -> Optional[str]:
+    """
+    Where do the extreme values of the crypto SVIX come from? Writes `out_path` (Markdown) with
+      1. per underlying and maturity: bars, median, 99th percentile, max and the share of bars above `threshold`
+         (in percent), from the per-file SVIX (the same cache as the network nodes);
+      2. price units per underlying: the approximate at-the-money implied volatility on `n_unit_files` evenly spaced
+         days (tens of percent for prices in USD; a tiny fraction of a percent for prices in coin);
+      3. the `n_worst` bars of the equally weighted SVIX: the value of every underlying at that bar, and for the
+         underlying with the largest value, every expiry up to 40 days: maturity, strikes, the SVIX of that expiry
+         alone, the approximate ATM volatility, zero bids, crossed quotes, prices above the no-arbitrage bound
+         (call <= underlying, put <= strike), and the median and largest age of the quotes at that bar (stale
+         quotes carried forward from earlier in the day).
+    Nothing is changed in the data or in the network: this only reports.
+    """
+    paths = _option_paths(target_path, start_date, end_date, underlyings)
+    if not paths:
+        print("[svix_diagnostics] no option chain found")
+        return None
+    asset_of = lambda p: Path(p).parts[-4]
+    if n_jobs and n_jobs > 1:
+        from joblib import Parallel, delayed
+        frames = Parallel(n_jobs=n_jobs)(delayed(_svix_for_file)(p, freq, cache_dir) for p in paths)
+    else:
+        frames = [_svix_for_file(p, freq, cache_dir) for p in paths]
+    per_asset, file_of = {}, {}
+    for p, f in zip(paths, frames):
+        if f is None or not len(f):
+            continue
+        per_asset.setdefault(asset_of(p), []).append(f)
+        file_of.setdefault(asset_of(p), {})[pd.Timestamp(f.index[0]).date()] = p
+    per_asset = {a: (100 * pd.concat(fs)).groupby(level=0).mean().sort_index() for a, fs in sorted(per_asset.items())}
+    for a, v in per_asset.items():
+        v.index = pd.DatetimeIndex(v.index)
+        v.index = v.index.tz_localize("UTC") if v.index.tz is None else v.index.tz_convert("UTC")
+    f2 = lambda x: "n/a" if x is None or not np.isfinite(x) else f"{x:,.2f}"
+    lines = ["# Crypto SVIX -- diagnostics of the extreme values", "",
+             f"Sample {start_date} to {end_date}, bars of {freq}; {len(paths)} option files; values in percent "
+             f"(annualised volatility). Threshold for 'extreme': {threshold:g}%.", "",
+             "## 1. Per underlying and maturity", "",
+             "| underlying | maturity | bars | median | 99th percentile | max | share above threshold |",
+             "|---|---|---|---|---|---|---|"]
+    for a, v in per_asset.items():
+        for c in [c for c in SVIX_COLUMNS if c in v.columns]:
+            x = v[c].dropna()
+            if not len(x):
+                continue
+            lines.append(f"| {a} | {c} | {len(x):,} | {f2(x.median())} | {f2(x.quantile(0.99))} | {f2(x.max())} | "
+                         f"{(x > threshold).mean():.2%} |")
+    lines += ["", "## 2. Price units (approximate at-the-money implied volatility)", "",
+              "Approximate at-the-money implied volatility from the option prices, in percent. Tens of percent "
+              "means prices in USD (what the SVIX formula assumes); a tiny fraction of a percent means prices in "
+              "units of the coin.", "", "| underlying | day | expiries | median ATM volatility (%) |", "|---|---|---|---|"]
+    for a, files in file_of.items():
+        days = sorted(files)
+        picks = [days[int(i)] for i in np.linspace(0, len(days) - 1, min(n_unit_files, len(days)))]
+        for d in dict.fromkeys(picks):
+            try:
+                snap = _chain_snapshot(files[d], pd.Timestamp(d) + pd.Timedelta(hours=12), freq)
+                det = _expiry_details(snap, pd.Timestamp(d, tz="UTC") + pd.Timedelta(hours=12))
+                vols = [r["atm_vol_pct"] for r in det if r["tenor_days"] >= 1 and np.isfinite(r["atm_vol_pct"])]
+                lines.append(f"| {a} | {d} | {len(det)} | " + (f"{np.median(vols):.4g}" if vols else "n/a") + " |")
+            except Exception as exc:
+                lines.append(f"| {a} | {d} | n/a | unreadable ({type(exc).__name__}) |")
+    svix = svix_series(paths, freq=freq, underlyings=underlyings, cache_dir=cache_dir, n_jobs=1)
+    lines += ["", f"## 3. The {n_worst} largest values of the equally weighted SVIX", ""]
+    if svix is not None:
+        svix = 100 * svix
+        worst = svix.max(axis=1).dropna().sort_values(ascending=False).head(n_worst)
+        lines += ["| bar | " + " | ".join(svix.columns) + " | value of each underlying (largest maturity value) |",
+                  "|---|" + "---|" * len(svix.columns) + "---|"]
+        details = []
+        for ts in worst.index:
+            each = {a: v.loc[ts].max() for a, v in per_asset.items() if ts in v.index and v.loc[ts].notna().any()}
+            lines.append(f"| {ts} | " + " | ".join(f2(svix.loc[ts, c]) for c in svix.columns) + " | "
+                         + ", ".join(f"{a}: {f2(x)}" for a, x in sorted(each.items(), key=lambda kv: -kv[1])) + " |")
+            if each:
+                culprit = max(each, key=each.get)
+                path = file_of.get(culprit, {}).get(pd.Timestamp(ts).date())
+                if path is not None:
+                    details.append((ts, culprit, path))
+        lines += ["", "### Expiries behind the largest values (underlying with the largest value at that bar)", "",
+                  "| bar | underlying | expiry | maturity (days) | OTM strikes | SVIX of the expiry | ATM volatility |"
+                  " zero bids | crossed | above bound | OTM quotes | median quote age (h) | oldest quote (h) |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for ts, culprit, path in details:
+            try:
+                for r in _expiry_details(_chain_snapshot(path, ts, freq), ts):
+                    lines.append(f"| {ts} | {culprit} | {r['expiry']} | {r['tenor_days']:.3f} | {r['otm_strikes']} | "
+                                 f"{f2(r['svix_expiry_pct'])} | {f2(r['atm_vol_pct'])} | "
+                                 f"{r['zero_bid']} | {r['crossed']} | {r['above_bound']} | {r['otm_quotes']} | "
+                                 f"{f2(r['median_age_h'])} | {f2(r['max_age_h'])} |")
+            except Exception as exc:
+                lines.append(f"| {ts} | {culprit} | unreadable ({type(exc).__name__}: {exc}) | | | | | | | | | | |")
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"[svix_diagnostics] saved {out}")
+    return str(out)
 
 
 def plot_transfer_entropy_network(
@@ -649,7 +901,8 @@ if __name__ == "__main__":
         "--eda_type",
         type=str,
         default="visuals",
-        help="Type of EDA to generate (visuals or table).",
+        help="Type of EDA to generate: visuals, table, or svix_diagnostics (where the extreme SVIX values come "
+             "from; writes tables/svix_diagnostics.md).",
     )
     parser.add_argument(
         "--te_lags",
@@ -690,6 +943,10 @@ if __name__ == "__main__":
         help="Where the SVIX of each option file is cached (shared with main.py when it points to the same folder).",
     )
     parser.add_argument("--cpu_count", type=int, default=1, help="Processes for the SVIX computation.")
+    parser.add_argument("--svix_threshold", type=float, default=300.0,
+                        help="svix_diagnostics: SVIX level (annualised, in percent) counted as extreme.")
+    parser.add_argument("--svix_worst", type=int, default=20,
+                        help="svix_diagnostics: number of largest values of the equally weighted SVIX examined.")
     parser.add_argument(
         "--seed",
         type=int,
@@ -702,7 +959,11 @@ if __name__ == "__main__":
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    if args.eda_type == "table":
+    if args.eda_type == "svix_diagnostics":
+        svix_diagnostics(args.target_path, args.start_date, args.end_date, freq=args.freq,
+                         underlyings=args.svix_underlyings, cache_dir=args.svix_cache_dir, n_jobs=args.cpu_count,
+                         threshold=args.svix_threshold, n_worst=args.svix_worst)
+    elif args.eda_type == "table":
         eda_table(
             args.target_path,
             args.start_date,
