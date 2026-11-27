@@ -297,3 +297,68 @@ SENSITIVITY_NOTES = (
     r'one-sided paired block-bootstrap $p<0.10$, $0.05$, $0.01$, not adjusted for the number of shares. --: not '
     r'available (too few crash onsets in a fitting or scoring block). The crash share was not chosen on these '
             r'results.')
+
+
+SIZE_TABLE_CAPTION = 'Empirical size and false alarms of the test on the pooled out-of-sample normal-regime dates.'
+
+
+def _level_entry(entries, alpha: float):
+    """The entry of `entries` (dict keyed by level, or list of dicts with 'alpha') at level `alpha`."""
+    if isinstance(entries, dict):
+        for key, value in entries.items():
+            if abs(float(key) - alpha) < 1e-9:
+                return value
+        return None
+    return next((e for e in entries or [] if abs(float(e.get('alpha', -1)) - alpha) < 1e-9), None)
+
+
+def size_table_to_latex(size: dict, calibration: Optional[dict] = None, false_alarms: Optional[dict] = None,
+                        steps_per_day: float = 24.0, block_len: Optional[int] = None, n_boot: Optional[int] = None,
+                        label: str = 'tab:size', caption: str = SIZE_TABLE_CAPTION,
+                        decision_rule_ref: str = r'Equation~\eqref{eqn:decision_rule}') -> str:
+    """
+    The size table of the manuscript: for each level alpha of `size` (StatisticalValidation.assess_size), the
+    rejection rate under the critical-value rule (T_t > F^{-1}(1 - alpha)) and under its p-value form (p_t <= alpha,
+    from `calibration`, StatisticalValidation.calibration_curve), each with its 95% moving-block-bootstrap interval
+    in small type UNDER the rate, then how false alarms arrive (`false_alarms`, StatisticalValidation.false_alarm_runs:
+    runs per week and mean run length, converted from windows to hours with `steps_per_day`). The caption is below
+    the table, followed by the notes. Missing entries are shown as --.
+    Preamble: booktabs, makecell, adjustbox, amsmath.
+    """
+    num = lambda x, s='.3f': '--' if x is None or x != x else format(x, s)
+    cell = lambda rate, ci: '--' if rate is None or rate != rate else (
+        r'\makecell{' + num(rate) + r' \\ {\footnotesize [' + f'{ci[0]:.3f}, {ci[1]:.3f}' + ']}}' if ci else num(rate))
+    hours_per_window = 24.0 / steps_per_day if steps_per_day else float('nan')
+    rows = []
+    for alpha in sorted(float(a) for a in size):
+        s = _level_entry(size, alpha) or {}
+        c = _level_entry((calibration or {}).get('grid'), alpha) or {}
+        f = _level_entry(false_alarms or {}, alpha) or {}
+        mean_run = f.get('mean_run')
+        rates = ' & '.join([cell(s.get('size'), s.get('size_ci')), cell(c.get('size'), c.get('ci'))])
+        runs = ' & '.join([num(f.get('runs_per_week'), '.2f'),
+                           num(None if mean_run is None else mean_run * hours_per_window, '.1f')])
+        rows.append(f'{alpha:.2f} & {rates} & & {runs}' + r' \\')
+    boot = 'moving-block-bootstrap intervals' + (
+        '' if block_len is None and n_boot is None else ' (' + ', '.join(
+            ([f'blocks of {_spell(block_len)} dates'] if block_len else []) +
+            ([f'{n_boot:,} replications'.replace(',', '{,}')] if n_boot else [])) + ')')
+    notes = (f'Rejection rates under the critical-value rule of {decision_rule_ref} and under its $p$-value form, '
+             f'with 95\\% {boot} in brackets. A false-alarm run is a stretch of consecutive rejected normal-regime '
+             'dates; runs arise because consecutive graphs are estimated on overlapping windows.')
+    out = [r'\begin{table}[H]', r'\centering', r'\small', r'\begin{adjustbox}{max width=\textwidth}',
+           r'\begin{tabular}{@{}lccccc@{}}', r'\toprule',
+           r' & \multicolumn{2}{c}{Rejection rate} & & \multicolumn{2}{c}{False-alarm runs} \\',
+           r'\cmidrule(lr){2-3}\cmidrule(lr){5-6}',
+           r'$\alpha$ & $\mathcal{T}_t>F_{0,t}^{-1}(1-\alpha)$ & $p_t\leq\alpha$ & & Runs per week & '
+           r'Mean length (h) \\', r'\midrule'] + rows + [
+           r'\bottomrule', r'\end{tabular}', r'\end{adjustbox}', r'\caption{' + caption + '}',
+           r'\label{' + label + '}', r'\par\vspace{4pt}', r'\begin{minipage}{\textwidth}',
+           r'\footnotesize \textit{Notes:} ' + notes, r'\end{minipage}', r'\end{table}', '']
+    return '\n'.join(out)
+
+
+def _spell(n) -> str:
+    words = {1: 'one', 2: 'two', 3: 'three', 4: 'four', 5: 'five', 6: 'six', 7: 'seven', 8: 'eight', 9: 'nine',
+             10: 'ten'}
+    return words.get(int(n), str(int(n)))
