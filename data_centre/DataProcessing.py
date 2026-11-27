@@ -37,6 +37,14 @@ SVIX_COLUMNS = tuple(f'svix_{d}d' for d in SVIX_MATURITIES)
 # Name under which the option-implied nodes enter the network: they describe the crypto market as a whole, so they
 # appear ONCE in the graph instead of once per asset.
 MARKET_NODE = 'CRYPTO'
+# Quality checks of an option expiry before it enters the SVIX (see _svix_variance_for_slice). An expiry is dropped
+# when more than SVIX_MAX_BAD_SHARE of its out-of-the-money quotes violate the no-arbitrage bounds (call price above
+# the forward, put price above the strike), or when its approximate at-the-money implied volatility is outside
+# SVIX_ATM_VOL_RANGE (annualised). Quotes outside the bounds are dropped in any case. SVIX_VERSION is part of the
+# cache file names, so values cached before these checks are not reused.
+SVIX_MAX_BAD_SHARE = 0.10
+SVIX_ATM_VOL_RANGE = (0.05, 5.0)
+SVIX_VERSION = 2
 OPTION_COLUMNS = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'bid_price',
                   'ask_price', 'mid_price', 'underlying_name']
 
@@ -65,11 +73,43 @@ def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
     return resampled
 
 
-def _svix_variance_for_slice(chain: pd.DataFrame, forward: float, tenor_years: float, r: float) -> float | None:
-    if tenor_years <= 0 or chain.empty:
+def _atm_vol(chain: pd.DataFrame, forward: float, tenor_years: float) -> float:
+    """Approximate at-the-money implied volatility of an expiry (Brenner and Subrahmanyam, 1988: price ~ 0.4 F sigma
+    sqrt(T)), from the mean mid price at the strike closest to the forward; NaN when it cannot be computed."""
+    if chain.empty or tenor_years <= 0 or not np.isfinite(forward) or forward <= 0:
+        return float('nan')
+    strike = chain['strike_price'].iloc[int(np.argmin(np.abs(chain['strike_price'].to_numpy() - forward)))]
+    price = chain.loc[chain['strike_price'] == strike, 'mid_price'].mean()
+    return float(price / (0.3989 * forward * np.sqrt(tenor_years)))
+
+
+def _svix_variance_for_slice(chain: pd.DataFrame, forward: float, tenor_years: float, r: float,
+                             max_bad_share: float = SVIX_MAX_BAD_SHARE,
+                             atm_vol_range: tuple = SVIX_ATM_VOL_RANGE) -> float | None:
+    """
+    SVIX variance of one expiry, 2 e^{rT} / (T F^2) * integral of out-of-the-money option prices over strikes, or None
+    when the expiry fails the quality checks:
+      * quotes above the no-arbitrage bounds (call > F, put > K) are dropped; if they are more than `max_bad_share`
+        of the out-of-the-money quotes, the expiry as a whole is dropped (its prices are not in the units the formula
+        assumes, or not usable);
+      * the approximate at-the-money implied volatility must lie in `atm_vol_range` (annualised);
+      * at least three strikes must remain.
+    """
+    if tenor_years <= 0 or chain.empty or not np.isfinite(forward) or forward <= 0:
         return None
     otm = chain[((chain['type'] == 'put') & (chain['strike_price'] <= forward)) |
                 ((chain['type'] == 'call') & (chain['strike_price'] >= forward))].copy()
+    if otm.empty:
+        return None
+    bound = np.where(otm['type'] == 'call', forward, otm['strike_price'])
+    bad = (otm['mid_price'].to_numpy() > bound) | ~(otm['mid_price'].to_numpy() >= 0)
+    if bad.mean() > max_bad_share:
+        return None
+    lo, hi = atm_vol_range
+    atm = _atm_vol(chain[chain['mid_price'] >= 0], forward, tenor_years)
+    if np.isfinite(atm) and not (lo <= atm <= hi):
+        return None
+    otm = otm[~bad]
     otm = otm.groupby('strike_price', as_index=False)['mid_price'].mean()
     otm = otm.sort_values('strike_price')
     if len(otm) < 3:
@@ -110,32 +150,33 @@ def compute_svix(filepath: str, freq: str = '60min', maturities: List[float] = S
             continue
         expiries = sorted(snap['expiration'].unique())
 
-        var_cache = {}
-        def var_for_expiry(expiry):
-            if expiry not in var_cache:
-                chain = snap[snap['expiration'] == expiry]
-                tenor_years = chain['tenor_days'].iloc[0] / 360.0
-                var = _svix_variance_for_slice(chain, forward, tenor_years, r)
-                var_cache[expiry] = (tenor_years, var)
-            return var_cache[expiry]
+        # each expiry with its own forward (median underlying price of its quotes); the expiries that fail the
+        # quality checks of _svix_variance_for_slice are left out of the interpolation
+        valid = {}
+        for expiry in expiries:
+            chain = snap[snap['expiration'] == expiry]
+            tenor_years = chain['tenor_days'].iloc[0] / 360.0
+            expiry_forward = float(chain['underlying_price'].median())
+            var = _svix_variance_for_slice(chain, expiry_forward, tenor_years, r)
+            if var is not None and np.isfinite(var) and var > 0:
+                valid[expiry] = (tenor_years, var)
+        days = {e: (e - ts).total_seconds() / 86400.0 for e in valid}
 
         row = []
         for target_days in target_days_list:
-            below = [e for e in expiries if (e - ts).total_seconds() / 86400.0 <= target_days]
-            above = [e for e in expiries if (e - ts).total_seconds() / 86400.0 > target_days]
+            below = [e for e in valid if days[e] <= target_days]
+            above = [e for e in valid if days[e] > target_days]
             svix2 = None
             if below and above:
-                T1, var1 = var_for_expiry(below[-1])
-                T2, var2 = var_for_expiry(above[0])
-                if var1 is not None and var2 is not None:
-                    N1, N2, Nt = T1 * 360.0, T2 * 360.0, target_days
-                    w = (N2 - Nt) / (N2 - N1)
-                    total_var = w * (T1 * var1) + (1 - w) * (T2 * var2)
-                    svix2 = total_var * (360.0 / target_days)
-            elif expiries:
-                nearest = min(expiries, key=lambda e: abs((e - ts).total_seconds() / 86400.0 - target_days))
-                _, var = var_for_expiry(nearest)
-                svix2 = var
+                T1, var1 = valid[max(below, key=days.get)]
+                T2, var2 = valid[min(above, key=days.get)]
+                N1, N2, Nt = T1 * 360.0, T2 * 360.0, target_days
+                w = (N2 - Nt) / (N2 - N1)
+                total_var = w * (T1 * var1) + (1 - w) * (T2 * var2)
+                svix2 = total_var * (360.0 / target_days)
+            elif valid:
+                nearest = min(valid, key=lambda e: abs(days[e] - target_days))
+                svix2 = valid[nearest][1]
             row.append(np.sqrt(svix2) if svix2 is not None and svix2 > 0 else np.nan)
         out_index.append(ts)
         out_rows.append(row)
@@ -147,7 +188,7 @@ def _svix_for_file(path, freq: str, cache_dir: str | None) -> pd.DataFrame:
     cached = None
     if cache_dir:
         parts = Path(path).parts
-        cached = Path(cache_dir) / f"{'_'.join(parts[-4:-2])}_{parts[-1]}_{freq}.parquet"
+        cached = Path(cache_dir) / f"{'_'.join(parts[-4:-2])}_{parts[-1]}_{freq}_v{SVIX_VERSION}.parquet"
         if cached.exists():
             return pd.read_parquet(cached)
     try:
