@@ -539,19 +539,23 @@ def _expiry_details(snap: pd.DataFrame, ts: pd.Timestamp, max_days: float = 40.0
     rows = []
     if snap.empty:
         return rows
-    forward = float(snap["underlying_price"].mean())
     for expiry, chain in snap.groupby("expiration"):
         tenor = (pd.Timestamp(expiry) - pd.Timestamp(ts)).total_seconds() / 86400.0
         if tenor <= 0 or tenor > max_days:
             continue
+        forward = float(chain["underlying_price"].median())       # each expiry's own forward, as compute_svix
         otm = chain[((chain["type"] == "put") & (chain["strike_price"] <= forward)) |
                     ((chain["type"] == "call") & (chain["strike_price"] >= forward))]
-        var = _svix_variance_for_slice(chain, forward, tenor / 360.0, 0.0)
+        # the SVIX of the expiry without the quality checks, and whether compute_svix keeps it
+        var = _svix_variance_for_slice(chain, forward, tenor / 360.0, 0.0, max_bad_share=1.0,
+                                       atm_vol_range=(0.0, float("inf")))
+        kept = _svix_variance_for_slice(chain, forward, tenor / 360.0, 0.0) is not None
         bound = np.where(otm["type"] == "call", forward, otm["strike_price"])
         bid = otm["bid_price"] if "bid_price" in otm else pd.Series(np.nan, index=otm.index)
         ask = otm["ask_price"] if "ask_price" in otm else pd.Series(np.nan, index=otm.index)
         rows.append({
             "expiry": str(pd.Timestamp(expiry)), "tenor_days": tenor, "otm_strikes": int(otm["strike_price"].nunique()),
+            "kept": kept,
             "svix_expiry_pct": 100 * float(np.sqrt(var)) if var is not None and var > 0 else float("nan"),
             "atm_vol_pct": _atm_vol_pct(chain, forward, tenor),
             "zero_bid": int((bid.fillna(0) <= 0).sum()), "crossed": int((ask < bid).sum()),
@@ -616,7 +620,8 @@ def svix_diagnostics(target_path: str, start_date: str, end_date: str, freq: str
     lines += ["", "## 2. Price units (approximate at-the-money implied volatility)", "",
               "Approximate at-the-money implied volatility from the option prices, in percent. Tens of percent "
               "means prices in USD (what the SVIX formula assumes); a tiny fraction of a percent means prices in "
-              "units of the coin.", "", "| underlying | day | expiries | median ATM volatility (%) |", "|---|---|---|---|"]
+              "units of the coin.", "", "| underlying | day | expiries | dropped by the quality checks | median ATM volatility (%) |",
+              "|---|---|---|---|---|"]
     for a, files in file_of.items():
         days = sorted(files)
         picks = [days[int(i)] for i in np.linspace(0, len(days) - 1, min(n_unit_files, len(days)))]
@@ -625,9 +630,10 @@ def svix_diagnostics(target_path: str, start_date: str, end_date: str, freq: str
                 snap = _chain_snapshot(files[d], pd.Timestamp(d) + pd.Timedelta(hours=12), freq)
                 det = _expiry_details(snap, pd.Timestamp(d, tz="UTC") + pd.Timedelta(hours=12))
                 vols = [r["atm_vol_pct"] for r in det if r["tenor_days"] >= 1 and np.isfinite(r["atm_vol_pct"])]
-                lines.append(f"| {a} | {d} | {len(det)} | " + (f"{np.median(vols):.4g}" if vols else "n/a") + " |")
+                lines.append(f"| {a} | {d} | {len(det)} | {sum(not r['kept'] for r in det)} | "
+                             + (f"{np.median(vols):.4g}" if vols else "n/a") + " |")
             except Exception as exc:
-                lines.append(f"| {a} | {d} | n/a | unreadable ({type(exc).__name__}) |")
+                lines.append(f"| {a} | {d} | n/a | n/a | unreadable ({type(exc).__name__}) |")
     svix = svix_series(paths, freq=freq, underlyings=underlyings, cache_dir=cache_dir, n_jobs=1)
     lines += ["", f"## 3. The {n_worst} largest values of the equally weighted SVIX", ""]
     if svix is not None:
@@ -646,22 +652,101 @@ def svix_diagnostics(target_path: str, start_date: str, end_date: str, freq: str
                 if path is not None:
                     details.append((ts, culprit, path))
         lines += ["", "### Expiries behind the largest values (underlying with the largest value at that bar)", "",
-                  "| bar | underlying | expiry | maturity (days) | OTM strikes | SVIX of the expiry | ATM volatility |"
+                  "| bar | underlying | expiry | kept | maturity (days) | OTM strikes | SVIX of the expiry | ATM volatility |"
                   " zero bids | crossed | above bound | OTM quotes | median quote age (h) | oldest quote (h) |",
-                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for ts, culprit, path in details:
             try:
                 for r in _expiry_details(_chain_snapshot(path, ts, freq), ts):
-                    lines.append(f"| {ts} | {culprit} | {r['expiry']} | {r['tenor_days']:.3f} | {r['otm_strikes']} | "
+                    lines.append(f"| {ts} | {culprit} | {r['expiry']} | {'yes' if r['kept'] else 'no'} | {r['tenor_days']:.3f} | "
+                                 f"{r['otm_strikes']} | "
                                  f"{f2(r['svix_expiry_pct'])} | {f2(r['atm_vol_pct'])} | "
                                  f"{r['zero_bid']} | {r['crossed']} | {r['above_bound']} | {r['otm_quotes']} | "
                                  f"{f2(r['median_age_h'])} | {f2(r['max_age_h'])} |")
             except Exception as exc:
-                lines.append(f"| {ts} | {culprit} | unreadable ({type(exc).__name__}: {exc}) | | | | | | | | | | |")
+                lines.append(f"| {ts} | {culprit} | unreadable ({type(exc).__name__}: {exc}) | | | | | | | | | | | |")
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"[svix_diagnostics] saved {out}")
+    return str(out)
+
+
+# ======================================================================================================================
+# Open-interest diagnostics: are the largest hourly changes of open interest real or data errors?
+# ======================================================================================================================
+
+def _hourly_open_interest(target_path: str, start_date: str, end_date: str, freq: str = "1h") -> pd.DataFrame:
+    """Open interest at the end of each bar of every perpetual (last positive value), and its signed log change
+    from the previous bar (missing after a gap), as in compute_eda_per_type and DataReader."""
+    date_range = pd.date_range(start=start_date, end=end_date, inclusive="left")
+    paths = [path for date in date_range
+             for path in Path(target_path).glob(f"*/*/perpetuals/{date.strftime(DATE_FORMAT)}")]
+    if not paths:
+        return pd.DataFrame(columns=["underlying_name", "timestamp", "open_interest", "oi_change"])
+    tmp = pl.concat([pl.scan_parquet(path).select(["timestamp", "underlying_name",
+                                                   pl.col("open_interest").cast(pl.Float64, strict=False)])
+                     for path in paths], how="vertical_relaxed")
+    tmp = tmp.filter(_kept_assets()).filter(pl.col("open_interest") > 0).sort(["underlying_name", "timestamp"])
+    tmp = tmp.group_by_dynamic(index_column="timestamp", every=freq, closed="left", label="left",
+                               group_by="underlying_name").agg(pl.col("open_interest").last())
+    tmp = tmp.sort(["underlying_name", "timestamp"])
+    step = pl.duration(milliseconds=int(pd.to_timedelta(freq).total_seconds() * 1000))
+    tmp = tmp.with_columns(pl.when(pl.col("timestamp").diff().over("underlying_name") == step)
+                           .then(pl.col("open_interest").log().diff().over("underlying_name"))
+                           .otherwise(None).alias("oi_change"))
+    return tmp.collect().to_pandas()
+
+
+def oi_diagnostics(target_path: str, start_date: str, end_date: str, freq: str = "1h", threshold: float = 50.0,
+                   n_worst: int = 20, out_path: str = "tables/oi_diagnostics.md") -> Optional[str]:
+    """
+    Writes `out_path` (Markdown): per perpetual, the number of bars, the share of bars whose open interest changes by
+    more than `threshold` (log change in percent, as in the summary table) and how many of them are reversed at the
+    next bar (a jump followed by a jump back of at least half its size, the signature of a bad print or a reset rather
+    than a real flow); then the `n_worst` largest changes with the open interest before, at and after the bar.
+    Nothing is changed in the data or in the network: this only reports.
+    """
+    oi = _hourly_open_interest(target_path, start_date, end_date, freq)
+    if oi.empty:
+        print("[oi_diagnostics] no perpetuals file found")
+        return None
+    oi = oi.sort_values(["underlying_name", "timestamp"]).reset_index(drop=True)
+    oi["change_pct"] = 100 * oi["oi_change"]
+    grp = oi.groupby("underlying_name")
+    oi["oi_before"] = grp["open_interest"].shift(1)
+    oi["oi_after"] = grp["open_interest"].shift(-1)
+    oi["next_pct"] = grp["change_pct"].shift(-1)
+    oi["reverted"] = (np.sign(oi["next_pct"]) == -np.sign(oi["change_pct"])) & \
+                     (oi["next_pct"].abs() >= 0.5 * oi["change_pct"].abs())
+    big = oi["change_pct"].abs() > threshold
+    f2 = lambda x: "n/a" if x is None or not np.isfinite(x) else f"{x:,.2f}"
+    lines = ["# Open interest -- diagnostics of the largest changes", "",
+             f"Sample {start_date} to {end_date}, bars of {freq}; changes are signed log changes in percent, as in the "
+             f"summary table. Threshold for 'large': {threshold:g}%. A large change is 'reversed' when the next bar "
+             "moves back by at least half of it.", "",
+             "## 1. Per perpetual", "",
+             "| perpetual | bars | first bar | median absolute change | 99.9th percentile of absolute change | "
+             "large changes | of which reversed |", "|---|---|---|---|---|---|---|"]
+    for name, g in oi.groupby("underlying_name"):
+        x = g["change_pct"].dropna().abs()
+        b = big[g.index]
+        lines.append(f"| {name} | {len(g):,} | {pd.Timestamp(g['timestamp'].iloc[0])} | {f2(x.median())} | "
+                     f"{f2(x.quantile(0.999)) if len(x) else 'n/a'} | {int(b.sum())} | "
+                     f"{int((b & g['reverted']).sum())} |")
+    worst = oi.loc[oi["change_pct"].notna()].reindex(
+        oi.loc[oi["change_pct"].notna(), "change_pct"].abs().sort_values(ascending=False).index).head(n_worst)
+    lines += ["", f"## 2. The {n_worst} largest changes", "",
+              "| perpetual | bar | open interest before | at the bar | after | change (%) | next change (%) | reversed |",
+              "|---|---|---|---|---|---|---|---|"]
+    for _, r in worst.iterrows():
+        lines.append(f"| {r['underlying_name']} | {pd.Timestamp(r['timestamp'])} | {f2(r['oi_before'])} | "
+                     f"{f2(r['open_interest'])} | {f2(r['oi_after'])} | {f2(r['change_pct'])} | {f2(r['next_pct'])} | "
+                     f"{'yes' if r['reverted'] else 'no'} |")
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"[oi_diagnostics] saved {out}")
     return str(out)
 
 
@@ -901,8 +986,9 @@ if __name__ == "__main__":
         "--eda_type",
         type=str,
         default="visuals",
-        help="Type of EDA to generate: visuals, table, or svix_diagnostics (where the extreme SVIX values come "
-             "from; writes tables/svix_diagnostics.md).",
+        help="Type of EDA to generate: visuals, table, svix_diagnostics (where the extreme SVIX values come "
+             "from; writes tables/svix_diagnostics.md) or oi_diagnostics (the largest changes of open interest; "
+             "writes tables/oi_diagnostics.md).",
     )
     parser.add_argument(
         "--te_lags",
@@ -955,6 +1041,8 @@ if __name__ == "__main__":
     parser.add_argument("--cpu_count", type=int, default=1, help="Processes for the SVIX computation.")
     parser.add_argument("--svix_threshold", type=float, default=300.0,
                         help="svix_diagnostics: SVIX level (annualised, in percent) counted as extreme.")
+    parser.add_argument("--oi_threshold", type=float, default=50.0,
+                        help="oi_diagnostics: hourly change of open interest (log change, in percent) counted as large.")
     parser.add_argument("--svix_worst", type=int, default=20,
                         help="svix_diagnostics: number of largest values of the equally weighted SVIX examined.")
     parser.add_argument(
@@ -973,6 +1061,9 @@ if __name__ == "__main__":
         svix_diagnostics(args.target_path, args.start_date, args.end_date, freq=args.freq,
                          underlyings=args.svix_underlyings, cache_dir=args.svix_cache_dir, n_jobs=args.cpu_count,
                          threshold=args.svix_threshold, n_worst=args.svix_worst)
+    elif args.eda_type == "oi_diagnostics":
+        oi_diagnostics(args.target_path, args.start_date, args.end_date, freq=args.freq, threshold=args.oi_threshold,
+                       n_worst=args.svix_worst)
     elif args.eda_type == "table":
         eda_table(
             args.target_path,
