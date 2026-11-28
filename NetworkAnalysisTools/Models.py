@@ -974,6 +974,16 @@ def _prev_graphs(dataset: TemporalGraphDataset, batch_indices: Sequence[int]) ->
     return torch.stack([dataset.snapshots[i + dataset.L - 1].te_graph for i in batch_indices])
 
 
+def network_table_fingerprint(network_table: pd.DataFrame) -> str:
+    """MD5 of the values, index and column names of the network table: the GLASSO and transfer-entropy caches are
+    reused only for exactly the same data."""
+    import hashlib
+    h = hashlib.md5()
+    h.update(pd.util.hash_pandas_object(network_table, index=True).to_numpy().tobytes())
+    h.update(repr([str(c) for c in network_table.columns]).encode())
+    return h.hexdigest()
+
+
 class NetworkModel:
     def __init__(self, start_date: str, end_date: str):
         self.start_date = start_date
@@ -1168,7 +1178,10 @@ class NetworkModel:
                         f" ({te_edge_filter} across the edges of each graph at {te_fdr_q:g}, {te_pvalue_method} "
                         f"p-values)")
                      if te_surrogates else ""))
-        cache_key = {'n_timestamps': int(len(glasso_ts)),
+        # the caches are keyed on the VALUES of the network table as well as its shape, so a change in any series
+        # (e.g. a corrected SVIX) invalidates them instead of silently reusing fits of the old data
+        data_fingerprint = network_table_fingerprint(network_table)
+        cache_key = {'data': data_fingerprint, 'n_timestamps': int(len(glasso_ts)),
                      'first': str(glasso_ts[0]) if len(glasso_ts) else None,
                      'last': str(glasso_ts[-1]) if len(glasso_ts) else None,
                      'columns': [str(c) for c in network_table.columns], 'lookback_rows': int(window_bars)}
@@ -1243,6 +1256,7 @@ class NetworkModel:
         te_cache_key = {'columns': [str(c) for c in network_table.columns], 'window_bars': int(window_bars),
                         'te_lag': int(te_lag), 'te_surrogates': int(te_surrogates), 'edge_filter': te_edge_filter,
                         'fdr_q': float(te_fdr_q), 'pvalue_method': te_pvalue_method,
+                        'data': data_fingerprint,
                         'n_rows': int(network_table.shape[0]), 'first_row': str(network_table.index[0]),
                         'last_row': str(network_table.index[-1])}
         te_cache, te_cache_new = {}, 0
