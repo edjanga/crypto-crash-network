@@ -14,7 +14,8 @@ import polars as pl
 import torch
 from config import DATE_FORMAT, FEATURE_NAME_MAPPING, HEIGHT, LABEL_AXIS_FONT_SIZE, SYMBOLS, TITLE_FONT_SIZE, WIDTH
 from data_centre.DataProcessing import DataReader, _kept_assets, add_drawdown_dummy, MARKET_NODE, svix_series, \
-    _standardise_timestamp, _svix_for_file, _svix_variance_for_slice, SVIX_COLUMNS, EXCLUDED_ASSETS
+    _standardise_timestamp, _svix_for_file, _svix_variance_for_slice, SVIX_COLUMNS, EXCLUDED_ASSETS, \
+    _fix_linear_option_units, _after_perp_burn_in
 MARKET_LABEL = "Crypto options"
 from NetworkAnalysisTools.Models import transfer_entropy_matrix
 MARKETS = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"]
@@ -173,6 +174,7 @@ def compute_eda_per_type(
         # end of the next (missing after a gap), and the average basis over the bar
         tmp = tmp.sort(["underlying_name", "timestamp"])
         tmp = tmp.filter(pl.col("open_interest") > 0)
+        tmp = _after_perp_burn_in(tmp)                       # as DataReader: start-up of the files left out
         tmp = tmp.group_by_dynamic(
             index_column="timestamp",
             every=freq,
@@ -508,6 +510,7 @@ def _chain_snapshot(path, ts: pd.Timestamp, freq: str) -> pd.DataFrame:
     df = pd.read_parquet(str(path), columns=cols)
     if "mid_price" not in df.columns:
         df["mid_price"] = (df["bid_price"] + df["ask_price"]) / 2
+    df = _fix_linear_option_units(df)                  # as compute_svix: linear options back in USD
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
     df["expiration"] = pd.to_datetime(df["expiration"], utc=True)
     df["quote_time"] = df["timestamp"]                 # when each quote was recorded, carried along with it
@@ -688,6 +691,7 @@ def _hourly_open_interest(target_path: str, start_date: str, end_date: str, freq
                                                    pl.col("open_interest").cast(pl.Float64, strict=False)])
                      for path in paths], how="vertical_relaxed")
     tmp = tmp.filter(_kept_assets()).filter(pl.col("open_interest") > 0).sort(["underlying_name", "timestamp"])
+    tmp = _after_perp_burn_in(tmp)                           # as DataReader: start-up of the files left out
     tmp = tmp.group_by_dynamic(index_column="timestamp", every=freq, closed="left", label="left",
                                group_by="underlying_name").agg(pl.col("open_interest").last())
     tmp = tmp.sort(["underlying_name", "timestamp"])

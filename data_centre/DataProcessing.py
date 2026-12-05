@@ -44,7 +44,43 @@ MARKET_NODE = 'CRYPTO'
 # cache file names, so values cached before these checks are not reused.
 SVIX_MAX_BAD_SHARE = 0.10
 SVIX_ATM_VOL_RANGE = (0.05, 5.0)
-SVIX_VERSION = 2
+SVIX_VERSION = 3
+# From late August 2025 the BTC and ETH files also hold the USDC-settled (linear) options of Deribit, symbols such as
+# BTC_USDC-1SEP25-108000-P. Their prices are already in USD but were stored multiplied by the underlying price, like
+# the coin-settled options converted from coin to USD (e.g. 49,330,610 = 455.00 USD x 108,418.92). A linear family of
+# one file is put back in USD when at least LINEAR_UNIT_SHARE of its quotes exceed the no-arbitrage bound
+# max(underlying, strike), which no correctly priced option does (see _fix_linear_option_units).
+LINEAR_UNIT_SHARE = 0.05
+# The perpetuals files start on 4 January 2024, and open interest builds up from almost zero over the first day and a
+# half (hourly changes of several hundred percent, data start-up rather than trading). The first PERP_BURN_IN_HOURS of
+# every perpetual are left out (open-interest change and basis alike).
+PERP_BURN_IN_HOURS = 48
+
+
+def _fix_linear_option_units(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Puts back in USD the linear (USDC-settled) option families of one option file whose prices were stored multiplied
+    by the underlying price. A family is the symbol prefix before the first '-' (e.g. 'BTC_USDC'); only prefixes with
+    an underscore (linear options) are considered, and a family is rescaled -- every price column divided by the row's
+    underlying price -- when at least LINEAR_UNIT_SHARE of its quotes are above max(underlying price, strike).
+    """
+    if df.empty or 'symbol' not in df or 'mid_price' not in df:
+        return df
+    family = df['symbol'].astype(str).str.split('-').str[0]
+    linear = family.str.contains('_', regex=False)
+    if not linear.any():
+        return df
+    bound = np.maximum(df['underlying_price'].astype(float), df['strike_price'].astype(float))
+    above = (df['mid_price'].astype(float) > bound) & linear
+    share = above.groupby(family).mean()
+    wrong = family.isin(share[share >= LINEAR_UNIT_SHARE].index) & linear
+    if wrong.any():
+        df = df.copy()
+        scale = df.loc[wrong, 'underlying_price'].astype(float)
+        for column in ('bid_price', 'ask_price', 'mid_price', 'last_price', 'mark_price'):
+            if column in df:
+                df.loc[wrong, column] = df.loc[wrong, column].astype(float) / scale
+    return df
 OPTION_COLUMNS = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'bid_price',
                   'ask_price', 'mid_price', 'underlying_name']
 
@@ -58,9 +94,10 @@ def _load_and_resample(filepath: str, freq: str) -> pd.DataFrame:
         raise ValueError(f"Input file is missing required columns: {missing}")
     if 'mid_price' not in df.columns:
         df['mid_price'] = (df['bid_price'] + df['ask_price']) / 2
+    df = _fix_linear_option_units(df)
     df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True)
     df['expiration'] = pd.to_datetime(df['expiration'], utc=True)
-    keep = ['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'mid_price']
+    keep =['symbol', 'timestamp', 'type', 'strike_price', 'expiration', 'underlying_price', 'mid_price']
     df = df[keep].set_index('timestamp').sort_index()
     # pd.to_timedelta: as a pandas OFFSET string '5m' means five MONTHS (minutes are 'min'), whereas polars --
     # which the rest of DataReader uses -- reads '5m' as five minutes. A Timedelta is unambiguous.
@@ -266,6 +303,14 @@ def svix_series(option_paths: list, freq: str, underlyings=None, cache_dir: str 
     print(f"[svix] equal-weighted SVIX of {len(per_asset)} underlying(s) ({', '.join(per_asset)}); bars by number "
           f"averaged: " + ', '.join(f"{int(k)}: {v / counts.sum():.1%}" for k, v in counts.items()))
     return svix
+
+
+def _after_perp_burn_in(frame, hours: float = PERP_BURN_IN_HOURS):
+    """Perpetuals rows from PERP_BURN_IN_HOURS after each perpetual's first row (with positive open interest)."""
+    if not hours:
+        return frame
+    return frame.filter(pl.col('timestamp') >= pl.col('timestamp').min().over('underlying_name')
+                        + pl.duration(milliseconds=int(hours * 3600 * 1000)))
 
 
 def _crash_state(scaled_drawdown: np.ndarray, kappa: float, hold: int) -> np.ndarray:
@@ -505,6 +550,7 @@ class DataReader:
                 self._perp_data.with_columns(pl.col('perp_basis')/(pl.col('underlying_price')).alias('perp_basis'))
             self._perp_data = self._perp_data.sort(['underlying_name', 'timestamp'])
             self._perp_data = self._perp_data.filter(pl.col('open_interest') > 0)
+            self._perp_data = _after_perp_burn_in(self._perp_data)
             self._perp_data = \
                 self._perp_data.group_by_dynamic(index_column='timestamp', every=self._freq, closed='left',
                                                  label='left', group_by='underlying_name')
