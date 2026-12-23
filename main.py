@@ -314,8 +314,8 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
                  benchmark_exclusion: int = 0, onset_calm: pd.Series = None, use_tgnn: bool = True,
                  crash_state: pd.DataFrame = None, split=None, window_bars: int = None, graph_freq: str = None,
                  te_surrogates: int = 0, te_edge_filter: str = 'quantile', te_fdr_q: float = 0.05,
-                 te_pvalue_method: str = 'empirical', te_cache_path: str = None,
-                 statistic_source: str = 'forecast', verbose: bool = True) -> dict:
+                 te_pvalue_method: str = 'empirical', te_cache_path: str = None, te_lag: int = 1,
+                 te_surrogate_block: int = 1, tgnn_grid=None, tgnn_seeds: int = 1, statistic_source: str = 'forecast', verbose: bool = True) -> dict:
     """
     Full analysis of the Crash test
 
@@ -368,7 +368,7 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
     network_model_obj = network_model_obj or NetworkModel(start_date=start_date, end_date=end_date)
     network_model_obj.statistic_source = statistic_source
     network_model_obj.train(network_table=network_table, crash_labels=crash_labels,
-                            L=L, cpu_count=cpu_count, top_k_edges_per_node=top_k_edges_per_node, te_lag=1,
+                            L=L, cpu_count=cpu_count, top_k_edges_per_node=top_k_edges_per_node, te_lag=te_lag,
                             val_frac=val_frac, test_frac=test_frac, batch_size=batch_size,
                             n_epochs=n_epochs, lr=lr, weight_decay=1e-4,
                             graph_forecast_weight=1.0, graph_forecast_warmup_epochs=10,
@@ -377,6 +377,7 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
                             split=split, window_bars=window_bars, graph_freq=graph_freq,
                             te_surrogates=te_surrogates, te_edge_filter=te_edge_filter, te_fdr_q=te_fdr_q,
                             te_pvalue_method=te_pvalue_method, te_cache_path=te_cache_path, verbose=verbose,
+                            te_surrogate_block=te_surrogate_block, tgnn_grid=tgnn_grid, tgnn_seeds=tgnn_seeds,
                             # with the observed statistic the network's role is its crash probability, so the epoch
                             # kept is the one with the best validation AUC of the classification head
                             selection_metric='auc' if statistic_source == 'observed' else 'graph')
@@ -501,6 +502,8 @@ def run_pipeline(network_table: pd.DataFrame, crash_labels: pd.Series, intraday_
         fit=fit_block, score=score_block, block_len=precrash_report['settings']['block_len'],
         n_bootstrap=n_bootstrap, verbose=verbose)
     results['rho'] = rho_t
+    # the competitor statistics of the test windows, saved with the windows (walk_forward_windows.parquet)
+    results['test_controls'] = {name: np.asarray(v, dtype=float) for name, v in score_controls.items()}
     results['incremental_report'] = incremental_report
     print_incremental_summary(incremental_report)
     if make_plots:
@@ -1173,6 +1176,9 @@ def fold_windows_frame(res: dict, stamps, fold: int, crash_state: pd.DataFrame =
         df[f'crit_{a:g}'] = np.asarray(c, dtype=float)
     if res.get('rho') is not None and len(res['rho']) == len(df):
         df['rho'] = np.asarray(res['rho'], dtype=float)
+    for name, values in (res.get('test_controls') or {}).items():
+        if len(values) == len(df) and name not in df:
+            df[name] = values
     for k, tgt in rep['horizon_targets'].items():
         df[f'y_h{k}'] = np.asarray(tgt['y'], dtype=float)
         df[f'eligible_h{k}'] = np.asarray(tgt['eligible'], dtype=bool)
@@ -1455,6 +1461,9 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
         stamps = model.sample_timestamps(model.tgnn_test_loader, which='last_input')
         res.pop('model')                       # the model object is refitted by the next fold
         frames.append(fold_windows_frame(res, stamps, fold, crash_state=crash_state, market_returns=market_returns))
+        res['tgnn_tuning'] = {'settings': getattr(model, 'tgnn_tuning', []),
+                              'chosen': getattr(model, 'tgnn_chosen_config', None),
+                              'seed_val_scores': getattr(model, 'tgnn_seed_scores', [])}
         res.update({'fold': fold, 'n_train': len(model.tgnn_train_indices), 'n_val': len(model.tgnn_val_indices),
                     'n_test': len(model.tgnn_test_indices), 'test_start': str(stamps[0]), 'test_end': str(stamps[-1])})
         folds.append(res)
@@ -1482,6 +1491,13 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
                                      episodes=episodes, windows=windows, provenance=provenance)
     summary = walk_forward_summary(folds, pooled, settings)
     summary['episodes'] = episodes
+    # logistic coefficients of every model in every fold (standardised), and a table of the main ones
+    summary['coefficients_by_fold'] = {
+        str(f['fold'] + 1): {str(k): r.get('coefficients') for k, r in (f.get('incremental_report') or {}).items()
+                             if isinstance(r, dict) and r.get('coefficients')} for f in folds}
+    write_coefficient_report(summary['coefficients_by_fold'], os.path.join(figures_dir, 'coefficients_by_fold.md'))
+    summary['tgnn_tuning'] = {str(f['fold'] + 1): f.get('tgnn_tuning') for f in folds}
+    write_tgnn_tuning_report(summary['tgnn_tuning'], windows, os.path.join(figures_dir, 'tgnn_tuning.md'))
     summary['provenance'] = provenance
     ref = windows[['timestamp', 'pool_size', 'centre'] + [c for c in ('pool_post_crash',) if c in windows]].copy() \
         if 'pool_size' in windows else None
@@ -1526,6 +1542,68 @@ def run_walk_forward(network_table: pd.DataFrame, crash_labels: pd.Series, intra
     return {'folds': folds, 'pooled': pooled, 'settings': settings, 'report_path': path, 'summary': summary,
             'results_path': results_path, 'figure_paths': figure_paths, 'windows_path': windows_path,
             'episodes': episodes, 'loeo': loeo_result, 'economic_value': economic}
+
+
+COEFFICIENT_MODELS = ('H', 'state', 'H_plus_state', 'combined', 'combined_plus_state', 'vol', 'H_plus_vol')
+
+
+def write_coefficient_report(coefs: dict, path: str, models=COEFFICIENT_MODELS) -> str:
+    """Standardised logistic coefficients per fold and horizon of the main models (coefficients_by_fold.md)."""
+    lines = ["# Logistic coefficients by fold", "",
+             "Standardised coefficients (features z-scored on the fitting block of each fold). 𝒯 enters in the "
+             "direction of H1 if its coefficient is positive (a negative coefficient on 𝒯 is the opposite of H1).", ""]
+    horizons = sorted({k for f in coefs.values() for k in f}, key=lambda x: int(x))
+    for k in horizons:
+        for m in models:
+            rows = [(fold, f[k][m]) for fold, f in coefs.items() if k in f and m in (f[k] or {})]
+            if not rows:
+                continue
+            variables = [v for v in rows[0][1] if v != 'intercept']
+            lines += [f"## t+{k}: {m}", "", "| fold | " + " | ".join(variables) + " |",
+                      "|---|" + "---|" * len(variables)]
+            lines += [f"| {fold} | " + " | ".join(f"{c.get(v, float('nan')):+.3f}" for v in variables) + " |"
+                      for fold, c in rows]
+            lines.append("")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, 'w') as fh:
+        fh.write('\n'.join(lines) + '\n')
+    print(f"[write_coefficient_report] saved {path}")
+    return path
+
+
+def write_tgnn_tuning_report(tuning: dict, windows: pd.DataFrame, path: str) -> str:
+    """Per fold: every TGNN setting tried with its validation score, the chosen one, the seeds' validation scores,
+    and the out-of-sample AUC of the (averaged) TGNN on the fold's test block (tgnn_tuning.md)."""
+    lines = ["# TGNN: settings chosen on the validation block", "",
+             "Each fold trains one network per setting on its training block and keeps the setting with the best "
+             "validation score; that setting is then trained with every seed and the networks are averaged. "
+             "Nothing here uses the test block, except the last column.", ""]
+    col = next((c for c in ('prob_fc_h1',) if c in windows), None)
+    for fold, t in tuning.items():
+        if not t:
+            continue
+        auc = float('nan')
+        if col is not None:
+            g = windows[windows['fold'] == int(fold)]
+            ok = g[col].notna() & g['y_h1'].notna()
+            if ok.any() and g.loc[ok, 'y_h1'].nunique() == 2:
+                auc = roc_auc_score(g.loc[ok, 'y_h1'], g.loc[ok, col])
+        lines += [f"## Fold {fold}", "", "| lr | encoder / GRU size | graph-loss weight | validation score | epochs |",
+                  "|---|---|---|---|---|"]
+        for r in t.get('settings') or []:
+            c = r['config']
+            mark = ' (chosen)' if t.get('chosen') == c else ''
+            lines.append(f"| {c['lr']:g} | {c['gnn_hidden_dim']:g} / {c['gru_hidden_dim']:g} | "
+                         f"{c['graph_forecast_weight']:g} | {r['val_score']:.4f}{mark} | {r['epochs']} |")
+        seeds = t.get('seed_val_scores') or []
+        lines += ["", f"Seeds: {len(seeds)}; validation scores " + ", ".join(f"{v:.4f}" for v in seeds)
+                  + f". Out-of-sample AUC of the averaged TGNN (logistic on its log-odds, t+1): "
+                  + ("n/a" if not np.isfinite(auc) else f"{auc:.3f}") + ".", ""]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, 'w') as fh:
+        fh.write('\n'.join(lines) + '\n')
+    print(f"[write_tgnn_tuning_report] saved {path}")
+    return path
 
 
 def report_series_coverage(network_table: pd.DataFrame, window_bars: int, graph_freq=None) -> pd.DataFrame:
@@ -1594,11 +1672,21 @@ def crash_definition_kwargs(args) -> dict:
             'crash_hold_hours': getattr(args, 'crash_hold_hours', None)}
 
 
+# Settings of the TGNN tried on the validation block of every fold with --tgnn_tune (learning rate, size of the graph
+# encoder / GRU, weight of the graph-forecast loss); the default network is lr 1e-4, 32 / 64, weight 1.
+TGNN_GRID = [{'lr': lr, 'gnn_hidden_dim': g, 'gru_hidden_dim': r, 'graph_forecast_weight': w}
+             for lr in (1e-4, 1e-3) for g, r in ((16, 32), (32, 64)) for w in (0.1, 1.0)]
+
+
 def te_cache_name(args, window_bars: int) -> str:
     """File name of the transfer-entropy graph cache for these graph settings."""
     edge = args.te_edge_filter if args.te_edge_filter == 'quantile' else \
         f"{args.te_edge_filter}{args.te_fdr_q:g}{'' if args.te_pvalue_method == 'empirical' else '_normal'}"
-    return f"te_graphs_{args.freq}_{args.graph_freq or args.freq}_{window_bars}bars_S{args.te_surrogates}_{edge}.pkl"
+    lag = int(getattr(args, 'te_lag', 1) or 1)
+    block = int(getattr(args, 'te_surrogate_block', 1) or 1)
+    # the default settings keep the old file name, so existing caches are reused
+    extra = (f"_lag{lag}" if lag != 1 else '') + (f"_block{block}" if block != 1 else '')
+    return f"te_graphs_{args.freq}_{args.graph_freq or args.freq}_{window_bars}bars_S{args.te_surrogates}_{edge}{extra}.pkl"
 
 
 def build_inputs(args, cache_dir: str = None, details: dict = None) -> dict:
@@ -1699,6 +1787,10 @@ def build_inputs(args, cache_dir: str = None, details: dict = None) -> dict:
                   glasso_cache_path=None if args.no_glasso_cache else os.path.join(cache_dir, cache_name),
                   window_bars=window_bars, graph_freq=args.graph_freq, te_surrogates=args.te_surrogates,
                   te_edge_filter=args.te_edge_filter, te_fdr_q=args.te_fdr_q, te_pvalue_method=args.te_pvalue_method,
+                  te_lag=int(getattr(args, 'te_lag', 1) or 1),
+                  te_surrogate_block=int(getattr(args, 'te_surrogate_block', 1) or 1),
+                  tgnn_grid=TGNN_GRID if getattr(args, 'tgnn_tune', False) else None,
+                  tgnn_seeds=int(getattr(args, 'tgnn_seeds', 1) or 1),
                   # the transfer-entropy graphs depend on the bars, the window and the edge test, not on the labels
                   te_cache_path=None if args.no_glasso_cache else os.path.join(cache_dir, te_cache_name(args, window_bars)),
                   statistic_source='observed', entropy_top_k=args.entropy_top_k,
@@ -1751,7 +1843,12 @@ ROBUSTNESS_VARIANTS = [('baseline', {}),
                        # onsets from a calm market only: the drawdown cannot predict them mechanically
                        ('calm onsets (drawdown above -kappa/2)', {'onset_max_drawdown': 0.5}),
                        ('reference set without the day after a crash', {'benchmark_exclusion_hours': 24}),
-                       ('no option nodes', {'use_options': False})]
+                       ('no option nodes', {'use_options': False}),
+                       # network design (referee): TE lag of 15 minutes, a looser edge test, and surrogates that keep
+                       # the persistence of the source
+                       ('TE lag 15 minutes', {'te_lag': 3}),
+                       ('edge test FDR 10%', {'te_fdr_q': 0.10}),
+                       ('block surrogates (12 bars)', {'te_surrogate_block': 12})]
 
 
 def robustness_row(name: str, summary: dict) -> dict:
@@ -1833,6 +1930,18 @@ def run_robustness(args, variants=None, n_epochs: int = 1) -> list:
     base = args.figures_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figures')
     root = os.path.join(base, 'robustness')
     rows = []
+    # rows of earlier robustness runs in the same folder are kept (a variant run again replaces its old row), so
+    # separate jobs (e.g. stages review and design of run_experiments.sh) add up to one report
+    earlier, results_file = [], os.path.join(root, 'robustness_results.json')
+    if os.path.exists(results_file):
+        try:
+            with open(results_file) as fh:
+                earlier = json.load(fh)
+        except (OSError, ValueError):
+            earlier = []
+    merged = lambda: [r for r in rows if r['variant'] == 'baseline'] + \
+        [r for r in earlier if r['variant'] not in {x['variant'] for x in rows}] + \
+        [r for r in rows if r['variant'] != 'baseline']
     for name, overrides in robustness_variants(args, variants):
         print("\n" + "=" * 100 + f"\n= ROBUSTNESS: {name}\n" + "=" * 100)
         a = copy.copy(args)
@@ -1849,9 +1958,10 @@ def run_robustness(args, variants=None, n_epochs: int = 1) -> list:
         except Exception as exc:
             print(f"[run_robustness] {name} FAILED: {type(exc).__name__}: {exc}")
             continue
-        write_robustness_report(rows, os.path.join(root, 'robustness_report.md'))
-        with open(os.path.join(root, 'robustness_results.json'), 'w') as fh:
-            json.dump(rows, fh, indent=1)
+        all_rows = merged()
+        write_robustness_report(all_rows, os.path.join(root, 'robustness_report.md'))
+        with open(results_file, 'w') as fh:
+            json.dump(all_rows, fh, indent=1)
     return rows
 
 
@@ -2197,9 +2307,11 @@ def run_null_network(args, n_windows: int = 200) -> list:
                {'n_surrogates': max(S, 1000), 'edge_filter': 'fdr', 'fdr_q': args.te_fdr_q},
                {'n_surrogates': S, 'edge_filter': 'fdr', 'fdr_q': args.te_fdr_q, 'pvalue_method': 'normal'},
                {'n_surrogates': max(S, 1000), 'edge_filter': 'bonferroni', 'fdr_q': args.te_fdr_q}]
+    # the baseline test with surrogates that keep the source's persistence (blocks of one hour)
+    configs.append({'n_surrogates': max(S, 1000), 'edge_filter': 'fdr', 'fdr_q': args.te_fdr_q, 'surrogate_block': 12})
     configs = [c for i, c in enumerate(configs) if c not in configs[:i]]
     rows = null_edge_rates(configs, n_nodes=args.null_n_nodes, n_obs=n_obs, n_windows=n_windows,
-                           n_jobs=args.cpu_count)
+                           phis=tuple(getattr(args, 'null_phis', None) or (0.0, 0.5)), n_jobs=args.cpu_count)
     outdir = os.path.join(args.figures_dir or 'figures', 'null_network')
     write_null_edge_report(rows, os.path.join(outdir, 'null_network_report.md'))
     with open(os.path.join(outdir, 'null_network_results.json'), 'w') as fh:
@@ -2381,6 +2493,14 @@ def build_parser() -> argparse.ArgumentParser:
                              '--te_fdr_q.')
     parser.add_argument('--te_fdr_q', type=float, default=0.05,
                         help='False-discovery rate (fdr) or family-wise level (bonferroni) of the edge test.')
+    parser.add_argument('--te_lag', type=int, default=1,
+                        help='Lag of the transfer entropy in bars (1 = 5 minutes at --freq 5m).')
+    parser.add_argument('--te_surrogate_block', type=int, default=1,
+                        help='Shuffle the source in blocks of this many bars (1 = observation by observation).')
+    parser.add_argument('--tgnn_tune', action='store_true',
+                        help='Choose the TGNN settings on the validation block of every fold among main.TGNN_GRID.')
+    parser.add_argument('--tgnn_seeds', type=int, default=1,
+                        help='Train the chosen TGNN with this many seeds and average the networks.')
     parser.add_argument('--te_pvalue_method', type=str, default='empirical', choices=['empirical', 'normal'],
                         help='Edge p-values from the shuffles: empirical (exact, but never below 1/(S+1), so fdr needs '
                              'a few hundred shuffles or more) or normal (tail of the standardised TE; too liberal, see --null_network).')
@@ -2452,6 +2572,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Count the spurious edges each edge test keeps on independent series (graph-level '
                              'false-positive rate) and write null_network/null_network_report.md; needs no data.')
     parser.add_argument('--null_n_nodes', type=int, default=12, help='--null_network: number of series per graph.')
+    parser.add_argument('--null_phis', type=float, nargs='+', default=[0.0, 0.5],
+                        help='--null_network: AR(1) coefficients of the independent series.')
     parser.add_argument('--null_windows', type=int, default=200, help='--null_network: graphs per setting.')
     parser.add_argument('--replot_sensitivity', type=str, default=None,
                         help='Path to a crash_share_results.json: redraw crash_share_sensitivity.pdf next to it and exit.')

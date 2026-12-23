@@ -328,6 +328,16 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
                 print(f"  [t+{k}] SKIPPED -- {report[k]['warning']}")
             continue
 
+        names = {'rho': ['rho'], 'H': ['T'], 'combined': ['rho', 'T'],
+                 'rho_plus_controls': ['rho'] + control_names, 'combined_plus_controls': ['rho', 'T'] + control_names,
+                 'state': list(state_names), 'H_plus_state': ['T'] + state_names,
+                 'rho_plus_state': ['rho'] + state_names, 'combined_plus_state': ['rho', 'T'] + state_names,
+                 'vol': [VOLATILITY_CONTROL], 'H_plus_vol': ['T', VOLATILITY_CONTROL],
+                 'rho_plus_vol': ['rho', VOLATILITY_CONTROL]}
+        for name in competitors:
+            names[COMPETITORS[name][0]] = [name]
+            names[f'H_plus_{COMPETITORS[name][0]}'] = ['T', name]
+
         def designs(T, rho, Z, m):
             cols = [Z[name][m] for name in control_names]
             d = {'rho': rho[m].reshape(-1, 1), 'H': T[m].reshape(-1, 1), 'combined': np.column_stack([rho[m], T[m]])}
@@ -379,6 +389,10 @@ def run_incremental_value_analysis(fit: dict, score: dict, block_len: int = 1, n
             # standardised coefficients (features are z-scored inside the pipeline)
             'coef_combined': {name: float(c) for name, c in zip(['rho', 'T'], clf_combined[-1].coef_[0])}
             if clf_combined is not None else None,
+            # standardised coefficients and intercept of EVERY fitted model, to compare signs and sizes across folds
+            'coefficients': {name: {'intercept': float(np.ravel(f[-1].intercept_)[0]),
+                                    **{v: float(c) for v, c in zip(names.get(name, []), f[-1].coef_[0])}}
+                             for name, f in fitted.items() if f is not None},
             # out-of-sample outcomes and predicted probabilities, so that walk-forward folds can be pooled
             # (index: position of each scored window in the score block, to map the probabilities back to windows)
             'oos': {'y': y_s, 'prob': {name: e['prob'] for name, e in evals.items()}, 'index': np.flatnonzero(ms)},

@@ -303,7 +303,7 @@ def save_results(results: dict, path: str) -> str:
 # ======================================================================================================================
 
 def _null_window_edges(n_nodes: int, n_obs: int, phi: float, n_surrogates: int, edge_filter: str, fdr_q: float,
-                       pvalue_method: str, seed: int) -> int:
+                       pvalue_method: str, seed: int, surrogate_block: int = 1) -> int:
     """Number of edges that survive the noise floor on n_nodes INDEPENDENT AR(1) series (no flow is real)."""
     rng = np.random.default_rng(seed)
     e = rng.standard_normal((n_obs + 100, n_nodes))
@@ -312,7 +312,7 @@ def _null_window_edges(n_nodes: int, n_obs: int, phi: float, n_surrogates: int, 
         x[t] = phi * x[t - 1] + e[t]
     te = transfer_entropy_matrix(pd.DataFrame(x[100:], columns=[f's{i}' for i in range(n_nodes)]),
                                  n_surrogates=n_surrogates, seed=seed, edge_filter=edge_filter, fdr_q=fdr_q,
-                                 pvalue_method=pvalue_method).to_numpy()
+                                 pvalue_method=pvalue_method, surrogate_block=surrogate_block).to_numpy()
     off = ~np.eye(n_nodes, dtype=bool)
     return int((te[off] > 0).sum())
 
@@ -330,11 +330,13 @@ def null_edge_rates(configs: Sequence[dict], n_nodes: int = 12, n_obs: int = 288
     m = n_nodes * (n_nodes - 1)
     rows = []
     for cfg in configs:
-        cfg = {'n_surrogates': 20, 'edge_filter': 'quantile', 'fdr_q': 0.05, 'pvalue_method': 'empirical', **cfg}
+        cfg = {'n_surrogates': 20, 'edge_filter': 'quantile', 'fdr_q': 0.05, 'pvalue_method': 'empirical',
+               'surrogate_block': 1, **cfg}
         for phi in phis:
             edges = np.asarray(Parallel(n_jobs=n_jobs)(
                 delayed(_null_window_edges)(n_nodes, n_obs, float(phi), int(cfg['n_surrogates']), cfg['edge_filter'],
-                                            float(cfg['fdr_q']), cfg['pvalue_method'], seed + i)
+                                            float(cfg['fdr_q']), cfg['pvalue_method'], seed + i,
+                                            int(cfg['surrogate_block']))
                 for i in range(n_windows)), dtype=float)
             row = {**cfg, 'phi': float(phi), 'n_nodes': n_nodes, 'n_obs': n_obs, 'n_windows': n_windows,
                    'possible_edges': m, 'mean_edges': float(edges.mean()), 'per_edge_rate': float(edges.mean() / m),
@@ -343,7 +345,7 @@ def null_edge_rates(configs: Sequence[dict], n_nodes: int = 12, n_obs: int = 288
             if verbose:
                 print(f"[null_edge_rates] S={cfg['n_surrogates']}, {cfg['edge_filter']}"
                       f"{'' if cfg['edge_filter'] == 'quantile' else ' ' + format(cfg['fdr_q'], 'g')}, "
-                      f"{cfg['pvalue_method']}, phi={phi:g}: {row['mean_edges']:.2f} spurious edges per graph of {m} "
+                      f"{cfg['pvalue_method']}, block {cfg['surrogate_block']}, phi={phi:g}: {row['mean_edges']:.2f} spurious edges per graph of {m} "
                       f"({row['per_edge_rate']:.3%}), {row['share_graphs_with_edge']:.1%} of graphs with any edge",
                       flush=True)
     return rows
@@ -354,17 +356,20 @@ def write_null_edge_report(rows: list, path: str) -> str:
            f"Each row builds {rows[0]['n_windows']} graphs of {rows[0]['n_nodes']} independent series "
            f"({rows[0]['n_obs']} observations each, AR(1) with coefficient phi), so every surviving edge is spurious. "
            f"A graph has {rows[0]['possible_edges']} possible directed edges.", "",
-           "| shuffles | edge test | level | p-values | phi | spurious edges per graph | per-edge rate | "
-           "graphs with any edge | most edges in a graph |", "|---|---|---|---|---|---|---|---|---|"]
+           "| shuffles | edge test | level | p-values | shuffle block | phi | spurious edges per graph | per-edge rate | "
+           "graphs with any edge | most edges in a graph |", "|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         level = '95% quantile' if r['edge_filter'] == 'quantile' else f"{r['fdr_q']:g}"
-        out.append(f"| {r['n_surrogates']} | {r['edge_filter']} | {level} | {r['pvalue_method']} | {r['phi']:g} | "
+        out.append(f"| {r['n_surrogates']} | {r['edge_filter']} | {level} | {r['pvalue_method']} | "
+                   f"{r.get('surrogate_block', 1)} | {r['phi']:g} | "
                    f"{r['mean_edges']:.2f} | {r['per_edge_rate']:.2%} | {r['share_graphs_with_edge']:.1%} | "
                    f"{r['max_edges']} |")
     out += ["", "With the per-edge rule every edge is screened at 5%, so about 5% of the possible edges survive by "
             "chance. Benjamini-Hochberg controls the expected share of false edges among those kept; when no edge "
             "is real that is the probability of keeping any edge. With empirical p-values the smallest attainable "
-            "p-value is 1 / (shuffles + 1), which limits how many edges FDR or Bonferroni can ever keep.", ""]
+            "p-value is 1 / (shuffles + 1), which limits how many edges FDR or Bonferroni can ever keep. A shuffle block "
+            "above 1 permutes blocks of consecutive observations of the source, which keeps its persistence within "
+            "a block.", ""]
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w') as fh:
         fh.write('\n'.join(out))
