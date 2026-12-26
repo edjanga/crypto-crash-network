@@ -1425,7 +1425,7 @@ if __name__ == "__main__":
 
             main_fig.update_layout(
                 title=dict(
-                    text=f"Network Structure and Correlation Spectral Radius: {figure_title[uncertainty_type]}",
+                    text="Network Structure and Correlation Spectral Radius",   # the figure shows every node, not RV only
                     x=0.5,
                     xanchor="center",
                     y=0.985,
